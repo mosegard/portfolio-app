@@ -1,6 +1,6 @@
 import React from 'react';
+import { getHouseholdTaxLimit } from '../../taxEngine';
 import {
-    TAX_LIMITS,
     calculateDanishTax,
     formatCurrency,
     formatCurrencyNoDecimals,
@@ -24,8 +24,7 @@ const TaxReportView = ({ taxYear, settings, calc }) => {
     const taxableIncome = Math.max(0, shareIncome - r.utilizedLossNormal);
 
     // Tax Limits (27% bracket limit)
-    const limitBase = TAX_LIMITS[taxYear] || 50000;
-    const limitActual = limitBase * (settings.married ? 2 : 1);
+    const limitActual = getHouseholdTaxLimit(taxYear, settings.married);
 
     let taxBill = calculateDanishTax(taxableIncome, limitActual);
 
@@ -40,9 +39,8 @@ const TaxReportView = ({ taxYear, settings, calc }) => {
     // The engine provides 'unrealizedStockGain' which is strictly (Value - Cost) for realization-taxed stocks.
     const unrealized = calc.unrealizedStockGain || 0;
     
-    // "Ekstra Skat" is the calculated tax liability if you sold everything today.
-    // The engine calculates this as 'currentTax'
-    const extraTaxIfSoldNow = calc.currentTax || 0;
+    // What selling every share today would add to this year's tax
+    const extraTaxIfSoldNow = calc.extraTaxIfSold || 0;
 
     // Optimization Scenario: Spreading sales over years to stay in 27% bracket
     const remaining27Room = Math.max(0, limitActual - taxableIncome);

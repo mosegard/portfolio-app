@@ -1,10 +1,11 @@
-import React, { useState, useMemo } from 'react';
+import { useState, useMemo } from 'react';
 import {
     formatDanishNumber,
     formatCurrency,
     formatNumber2,
     getLocalISO
 } from '../../utils';
+import { getLivePrice, getPositionValue, getPositionValueWithPrev, isActivePosition, isTradedToday } from '../../valuation';
 import ModalPortal from '../ModalPortal';
 import Sparkline from '../Sparkline';
 import DetailedChart from '../DetailedChart';
@@ -12,48 +13,16 @@ import DetailedChart from '../DetailedChart';
 const HoldingsView = ({ portfolio, marketData, loading, lastUpdate }) => {
     const [selectedIndex, setSelectedIndex] = useState(null);
 
-    // --- Local Helper Functions ---
-    const getFxRate = (cur) => {
-        const C = (cur || '').toUpperCase();
-        if (!C || C === 'DKK') return 1;
-        const fxM = marketData[`${C}DKK=X`] || {};
-        return (fxM.price ?? fxM.previousClose ?? 1);
-    };
-
-    const getPositionValueWithPrev = (p) => {
-        if (!p || Math.abs(p.qty) < 0.01) {
-            const fxRate = getFxRate(p?.cur);
-            return { val: 0, prevVal: 0, price: 0, prevClose: 0, fxRate };
-        }
-        const m = marketData[p.ticker] || {};
-        const price = m.price ?? m.previousClose ?? 0;
-        const prevClose = m.previousClose ?? price;
-        const fxRate = getFxRate(p.cur);
-        const val = p.qty * price * fxRate;
-        const prevVal = p.qty * prevClose * fxRate;
-        return { val, prevVal, price, prevClose, fxRate };
-    };
-
     // --- Build full position list: active first (sorted by value desc), then closed (sorted by last tx date desc) ---
     const { activeList, closedList, allPositions } = useMemo(() => {
         const allEntries = Object.values(portfolio);
-        const active = allEntries.filter(p => Math.abs(p.qty) > 0.01);
+        const active = allEntries.filter(isActivePosition);
         const closed = allEntries.filter(p =>
-            Math.abs(p.qty) <= 0.01 &&
-            p.txs &&
-            p.txs.some(t => t.type === 'SELL')
+            !isActivePosition(p) && p.txs.some(t => t.type === 'SELL')
         );
 
         // Sort active by value descending
-        active.sort((a, b) => {
-            const mA = marketData[a.ticker] || {};
-            const mB = marketData[b.ticker] || {};
-            const priceA = mA.price || 0;
-            const priceB = mB.price || 0;
-            const fxA = (marketData[`${a.cur}DKK=X`] || {}).price || 1;
-            const fxB = (marketData[`${b.cur}DKK=X`] || {}).price || 1;
-            return (b.qty * priceB * fxB) - (a.qty * priceA * fxA);
-        });
+        active.sort((a, b) => getPositionValue(b, marketData) - getPositionValue(a, marketData));
 
         // Sort closed by last transaction date descending
         closed.sort((a, b) => {
@@ -64,8 +33,6 @@ const HoldingsView = ({ portfolio, marketData, loading, lastUpdate }) => {
 
         return { activeList: active, closedList: closed, allPositions: [...active, ...closed] };
     }, [portfolio, marketData]);
-
-    const now = new Date();
 
     // --- CALCULATE TOTALS (only for active) ---
     let totalVal = 0;
@@ -78,16 +45,10 @@ const HoldingsView = ({ portfolio, marketData, loading, lastUpdate }) => {
     let prevVal_All = 0;
 
     activeList.forEach(p => {
-        const m = marketData[p.ticker] || {};
-        const { val, price, prevClose, fxRate } = getPositionValueWithPrev(p);
+        const { val, price, prevClose, fxRate } = getPositionValueWithPrev(p, marketData);
         const cost = p.qty * p.avg;
         totalVal += val;
         totalCost += cost;
-
-        const lastTrade = new Date((m.lastTradeTime || 0) * 1000);
-        const isToday = lastTrade.getDate() === now.getDate() &&
-            lastTrade.getMonth() === now.getMonth() &&
-            lastTrade.getFullYear() === now.getFullYear();
 
         let dailyGainVal = 0;
         if (price > 0 && prevClose > 0) {
@@ -98,7 +59,7 @@ const HoldingsView = ({ portfolio, marketData, loading, lastUpdate }) => {
         dayGain_All += dailyGainVal;
         prevVal_All += prevVal;
 
-        if (isToday) {
+        if (isTradedToday(marketData[p.ticker])) {
             activeCount++;
             dayGain_Active += dailyGainVal;
             prevVal_Active += prevVal;
@@ -115,9 +76,9 @@ const HoldingsView = ({ portfolio, marketData, loading, lastUpdate }) => {
     // --- Sparkline data helper ---
     const getSparkData = (p) => {
         const m = marketData[p.ticker] || {};
-        const price = m.price ?? m.previousClose ?? 0;
+        const price = getLivePrice(p.ticker, marketData);
         const prevClose = m.previousClose ?? price;
-        const isActive = Math.abs(p.qty) > 0.01;
+        const isActive = isActivePosition(p);
 
         let startDateStr = null;
         if (isActive) {
@@ -151,56 +112,28 @@ const HoldingsView = ({ portfolio, marketData, loading, lastUpdate }) => {
         return sparkData;
     };
 
-    // --- Realized gain for closed positions ---
-    const calcRealizedGain = (p) => {
-        let totalCostDKK = 0;
-        let totalProceedsDKK = 0;
-        (p.txs || []).forEach(tx => {
-            const fxR = tx.fxRate || 1;
-            const comm = (tx.commission || 0) * fxR;
-            if (tx.type === 'BUY') {
-                totalCostDKK += tx.qty * tx.price * fxR + comm;
-            } else if (tx.type === 'SELL') {
-                totalProceedsDKK += Math.abs(tx.qty) * tx.price * fxR - comm;
-            }
-        });
-        return { gain: totalProceedsDKK - totalCostDKK, costBasis: totalCostDKK };
-    };
-
-    const handleNavigate = (newIndex) => {
-        setSelectedIndex(newIndex);
-    };
-
-    const openChart = (positionIndex) => {
-        setSelectedIndex(positionIndex);
-    };
-
     const selectedPosition = selectedIndex !== null ? allPositions[selectedIndex] : null;
 
     // --- Render a position row ---
-    const renderRow = (p, globalIndex, isClosed) => {
+    const renderRow = (p, globalIndex) => {
         const m = marketData[p.ticker] || {};
-        const { val, price, prevClose, fxRate } = getPositionValueWithPrev(p);
-        const gain = isClosed ? 0 : val - (p.qty * p.avg);
-        const costBasis = isClosed ? 0 : (p.qty * p.avg);
+        const { val, price, prevClose, fxRate } = getPositionValueWithPrev(p, marketData);
+        const costBasis = p.qty * p.avg;
+        const gain = val - costBasis;
         const pct = costBasis > 0 ? (gain / costBasis) * 100 : null;
 
         const lastTradeTime = m.lastTradeTime || 0;
-        const lastTradeDate = new Date(lastTradeTime * 1000);
         const nowSec = Math.floor(Date.now() / 1000);
         const diffSeconds = nowSec - lastTradeTime;
 
-        const isStockToday = lastTradeDate.getDate() === now.getDate() &&
-            lastTradeDate.getMonth() === now.getMonth() &&
-            lastTradeDate.getFullYear() === now.getFullYear();
-
+        const isStockToday = isTradedToday(m);
         const isMarketOpen = lastTradeTime > 0 && diffSeconds < 2700;
 
         let dailyGainVal = 0;
         let dailyPct = 0;
         let debugTitle = "No Data";
 
-        if (!isClosed && price > 0 && prevClose > 0) {
+        if (price > 0 && prevClose > 0) {
             const dailyDiff = price - prevClose;
             dailyGainVal = dailyDiff * p.qty * fxRate;
             dailyPct = (dailyDiff / prevClose) * 100;
@@ -211,54 +144,51 @@ const HoldingsView = ({ portfolio, marketData, loading, lastUpdate }) => {
         const sparkPositive = sparkData.length >= 2 ? sparkData[sparkData.length - 1] >= sparkData[0] : true;
 
         return (
-            <tr key={p.ticker + p.acc} className={`hover:bg-gray-50 ${isClosed ? 'opacity-60' : ''}`}>
+            <tr key={p.ticker + p.acc} className="hover:bg-gray-50">
                 <td className="px-1 py-3 font-medium text-gray-900 flex items-center gap-2 whitespace-nowrap">
-                    {!isClosed && (
-                        <span
-                            className={`w-2.5 h-2.5 rounded-full ${isMarketOpen ? 'bg-green-500 animate-pulse shadow-[0_0_5px_rgba(34,197,94,0.6)]' : 'bg-gray-300'}`}
-                            title={isMarketOpen ? `Active (${Math.floor(diffSeconds / 60)}m ago)` : `Closed (${Math.floor(diffSeconds / 3600)}h ago)`}
-                        ></span>
-                    )}
-                    {isClosed && <span className="w-2.5 h-2.5 rounded-full bg-gray-200"></span>}
+                    <span
+                        className={`w-2.5 h-2.5 rounded-full ${isMarketOpen ? 'bg-green-500 animate-pulse shadow-[0_0_5px_rgba(34,197,94,0.6)]' : 'bg-gray-300'}`}
+                        title={isMarketOpen ? `Active (${Math.floor(diffSeconds / 60)}m ago)` : `Closed (${Math.floor(diffSeconds / 3600)}h ago)`}
+                    ></span>
                     {p.ticker}
                 </td>
 
                 <td className="px-1 py-3 text-right whitespace-nowrap hidden xl:table-cell">
-                    {isClosed ? <span className="text-gray-400">0</span> : formatDanishNumber(p.qty, 10)}
+                    {formatDanishNumber(p.qty, 10)}
                 </td>
 
                 <td className="px-1 py-3 text-right font-mono font-medium text-blue-700 whitespace-nowrap hidden sm:table-cell">
-                    {!isClosed && price > 0 ? <span>{formatNumber2(price)}</span> : <span className="text-gray-300">-</span>}
+                    {price > 0 ? <span>{formatNumber2(price)}</span> : <span className="text-gray-300">-</span>}
                 </td>
 
-                <td className={`px-1 py-3 text-right font-medium whitespace-nowrap ${isClosed ? 'text-gray-300' : (!isStockToday ? 'text-gray-400' : (dailyGainVal >= 0 ? 'text-green-600' : 'text-red-600'))}`}>
-                    {isClosed ? '-' : (price > 0 ? formatCurrency(dailyGainVal) : '-')}
+                <td className={`px-1 py-3 text-right font-medium whitespace-nowrap ${!isStockToday ? 'text-gray-400' : (dailyGainVal >= 0 ? 'text-green-600' : 'text-red-600')}`}>
+                    {price > 0 ? formatCurrency(dailyGainVal) : '-'}
                 </td>
 
-                <td className={`px-1 py-3 text-right border-b border-dotted border-gray-200 whitespace-nowrap ${isClosed ? 'text-gray-300' : (!isStockToday ? 'text-gray-400' : (dailyPct >= 0 ? 'text-green-600' : 'text-red-600'))}`}
-                    title={isClosed ? '' : debugTitle}
+                <td className={`px-1 py-3 text-right border-b border-dotted border-gray-200 whitespace-nowrap ${!isStockToday ? 'text-gray-400' : (dailyPct >= 0 ? 'text-green-600' : 'text-red-600')}`}
+                    title={debugTitle}
                 >
-                    {isClosed ? '-' : (price > 0 ? `${formatNumber2(dailyPct)}%` : '-')}
+                    {price > 0 ? `${formatNumber2(dailyPct)}%` : '-'}
                 </td>
 
                 <td className="px-1 py-1 text-center hidden md:table-cell align-middle">
                     {sparkData.length >= 2 ? (
                         <div className="flex justify-center">
-                            <Sparkline data={sparkData} positive={sparkPositive} onClick={() => openChart(globalIndex)} />
+                            <Sparkline data={sparkData} positive={sparkPositive} onClick={() => setSelectedIndex(globalIndex)} />
                         </div>
                     ) : (
-                        <span className="text-gray-300 cursor-pointer" onClick={() => openChart(globalIndex)}>-</span>
+                        <span className="text-gray-300 cursor-pointer" onClick={() => setSelectedIndex(globalIndex)}>-</span>
                     )}
                 </td>
 
                 <td className="px-1 py-3 text-right font-bold whitespace-nowrap hidden lg:table-cell">
-                    {isClosed ? '-' : formatCurrency(val)}
+                    {formatCurrency(val)}
                 </td>
-                <td className={`px-1 py-3 text-right whitespace-nowrap ${isClosed ? 'text-gray-300' : (gain >= 0 ? 'text-green-600' : 'text-red-600')}`}>
-                    {isClosed ? '-' : formatCurrency(gain)}
+                <td className={`px-1 py-3 text-right whitespace-nowrap ${gain >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                    {formatCurrency(gain)}
                 </td>
-                <td className={`px-1 py-3 text-right whitespace-nowrap hidden sm:table-cell ${isClosed ? 'text-gray-300' : (gain >= 0 ? 'text-green-600' : 'text-red-600')}`}>
-                    {isClosed ? '-' : (pct === null ? '\u2014' : `${formatNumber2(pct)}%`)}
+                <td className={`px-1 py-3 text-right whitespace-nowrap hidden sm:table-cell ${gain >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                    {pct === null ? '\u2014' : `${formatNumber2(pct)}%`}
                 </td>
             </tr>
         );
@@ -283,7 +213,7 @@ const HoldingsView = ({ portfolio, marketData, loading, lastUpdate }) => {
                             livePrice={(marketData[selectedPosition.ticker] || {}).price ?? (marketData[selectedPosition.ticker] || {}).previousClose ?? 0}
                             allPositions={allPositions}
                             currentIndex={selectedIndex}
-                            onNavigate={handleNavigate}
+                            onNavigate={setSelectedIndex}
                         />
                     </div>
                 </ModalPortal>
@@ -328,8 +258,8 @@ const HoldingsView = ({ portfolio, marketData, loading, lastUpdate }) => {
                         </tbody>
 
                         {/* Active holdings */}
-                        <tbody className="divide-y">
-                            {activeList.map((p, i) => renderRow(p, i, false))}
+                        <tbody className="divide-y divide-gray-100">
+                            {activeList.map((p, i) => renderRow(p, i))}
                         </tbody>
 
                     </table>
@@ -355,7 +285,8 @@ const HoldingsView = ({ portfolio, marketData, loading, lastUpdate }) => {
                                 </thead>
                                 <tbody className="divide-y divide-gray-100">
                                     {closedList.map((p, i) => {
-                                        const { gain, costBasis } = calcRealizedGain(p);
+                                        const costBasis = p.totalBoughtDKK;
+                                        const gain = p.totalSoldDKK - costBasis;
                                         const pct = costBasis > 0 ? (gain / costBasis) * 100 : null;
                                         const sparkData = getSparkData(p);
                                         const sparkPositive = sparkData.length >= 2
@@ -374,7 +305,7 @@ const HoldingsView = ({ portfolio, marketData, loading, lastUpdate }) => {
                                                     <span className="w-2 h-2 rounded-full bg-gray-300 flex-shrink-0"></span>
                                                     <span
                                                         className="cursor-pointer hover:text-blue-600"
-                                                        onClick={() => openChart(globalIndex)}
+                                                        onClick={() => setSelectedIndex(globalIndex)}
                                                     >{p.ticker}</span>
                                                 </td>
                                                 <td className="px-1 py-2 text-gray-400 whitespace-nowrap hidden sm:table-cell text-xs">
@@ -388,7 +319,7 @@ const HoldingsView = ({ portfolio, marketData, loading, lastUpdate }) => {
                                                 <td className="px-1 py-1 text-center hidden md:table-cell align-middle">
                                                     {sparkData.length >= 2 ? (
                                                         <div className="flex justify-center">
-                                                            <Sparkline data={sparkData} positive={sparkPositive} onClick={() => openChart(globalIndex)} />
+                                                            <Sparkline data={sparkData} positive={sparkPositive} onClick={() => setSelectedIndex(globalIndex)} />
                                                         </div>
                                                     ) : (
                                                         <span className="text-gray-300">–</span>

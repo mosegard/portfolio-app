@@ -1,51 +1,37 @@
-// Add useCallback to the import
-import React, { useState, useEffect, useCallback } from 'react';
-import { formatCurrency } from '../../utils';
+import { useState } from 'react';
+import { CACHE_KEY } from '../../hooks/useMarketData';
+import { formatNumber2 } from '../../utils';
 
-const CACHE_KEY = 'marketDataCache_v2'; 
+const readCache = () => {
+    try {
+        const raw = localStorage.getItem(CACHE_KEY) || '{}';
+        return { data: JSON.parse(raw), size: new Blob([raw]).size };
+    } catch (e) {
+        console.error('Failed to load cache', e);
+        return { data: {}, size: 0 };
+    }
+};
 
 const CacheInspectorView = ({ onClose }) => {
-    const [cacheData, setCacheData] = useState({});
-    const [cacheSize, setCacheSize] = useState(0);
-
-    // 1. Define loadCache FIRST, wrapped in useCallback
-    // Dependency array is empty [] because it only uses internal state setters or constants
-    const loadCache = useCallback(() => {
-        try {
-            const raw = localStorage.getItem(CACHE_KEY) || '{}';
-            // Calculate size in KB
-            const size = new Blob([raw]).size;
-            setCacheSize(size);
-            setCacheData(JSON.parse(raw));
-        } catch (e) {
-            console.error("Failed to load cache", e);
-        }
-    }, []);
-
-    // 2. useEffect can now safely reference loadCache
-    useEffect(() => {
-        loadCache();
-    }, [loadCache]); // Safe to add as dependency now because useCallback keeps it stable
+    const [{ data: cacheData, size: cacheSize }, setCache] = useState(readCache);
 
     const deleteTicker = (ticker) => {
         if (!confirm(`Delete cache for ${ticker}?`)) return;
         const newCache = { ...cacheData };
         delete newCache[ticker];
         localStorage.setItem(CACHE_KEY, JSON.stringify(newCache));
-        loadCache(); 
+        setCache(readCache());
     };
 
     const clearAll = () => {
         if (!confirm("ARE YOU SURE? This will delete ALL market data prices.")) return;
         localStorage.removeItem(CACHE_KEY);
-        loadCache();
-        window.location.reload(); 
+        window.location.reload();
     };
 
     const sortedKeys = Object.keys(cacheData).sort();
 
     return (
-        // ... (Rest of your JSX remains exactly the same)
         <div className="fixed inset-0 z-50 bg-gray-100 flex flex-col p-6 animate-in slide-in-from-bottom-10">
             {/* Header */}
             <div className="flex justify-between items-center mb-6">
@@ -93,7 +79,7 @@ const CacheInspectorView = ({ onClose }) => {
                                     <tr key={ticker} className="hover:bg-gray-50">
                                         <td className="p-3 font-bold text-gray-800">{ticker}</td>
                                         <td className="p-3 text-gray-500 font-mono text-xs">{date}</td>
-                                        <td className="p-3 text-right font-mono">{formatCurrency(price)}</td>
+                                        <td className="p-3 text-right font-mono">{formatNumber2(price)} {item.c}</td>
                                         <td className="p-3 text-right font-mono text-gray-500">{points}</td>
                                         <td className="p-3 text-center">
                                             <button 
