@@ -1,235 +1,198 @@
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { compressMarketData, decompressMarketData } from '../utils';
+import { fetchChart, parseHistory } from '../yahoo';
 
-const CACHE_KEY = 'marketDataCache_v2';
-const STALE_THRESHOLD_ACTIVE = 60 * 1000; 
-const STALE_THRESHOLD_INACTIVE = 24 * 60 * 60 * 1000; 
+export const CACHE_KEY = 'marketDataCache_v3';
+const OBSOLETE_CACHE_KEY = 'marketDataCache_v2'; // prices and exchange rates rounded to two decimals
 
-export default function useMarketData(txs, settings, uniqueTickers) {
-    
-    // 1. LAZY INITIALIZATION
-    const [marketData, setMarketData] = useState(() => {
-        try {
-            const raw = localStorage.getItem(CACHE_KEY);
-            if (raw) {
-                const compressedStore = JSON.parse(raw);
-                const inflated = {};
-                
-                Object.keys(compressedStore).forEach(ticker => {
-                    const item = compressedStore[ticker];
-                    if (item && item.h) {
-                        inflated[ticker] = {
-                            history: decompressMarketData(item.h),
-                            lastUpdated: item.u || Date.now(),
-                            currency: item.c,           
-                            price: item.p,              
-                            previousClose: item.pc,     
-                            lastTradeTime: item.lt,     
-                            ...item 
-                        };
-                    }
-                });
-                console.log(`[MarketData] Loaded ${Object.keys(inflated).length} tickers from cache.`);
-                return inflated;
-            }
-        } catch (e) {
-            console.error("[MarketData] Cache load failed", e);
-        }
+const REFRESH_INTERVAL = 60 * 1000;
+// Slightly below the refresh interval, so a quote is always due again at the next tick.
+const STALE_ACTIVE = 55 * 1000;
+const STALE_INACTIVE = 24 * 60 * 60 * 1000;
+const DAY_SECONDS = 24 * 60 * 60;
+const RECENT_DAYS = 7;
+const FULL_RELOAD_AFTER = 30 * DAY_SECONDS * 1000;
+
+const fxTicker = (currency) => `${currency}DKK=X`;
+
+const readCache = () => {
+    try {
+        return JSON.parse(localStorage.getItem(CACHE_KEY)) || {};
+    } catch (e) {
+        console.error('[MarketData] Cache load failed', e);
         return {};
-    });
+    }
+};
 
-    const [loading, setLoading] = useState(false);
+const inflate = (item) => ({
+    history: decompressMarketData(item.h),
+    historyFrom: item.f,
+    fullyLoadedAt: item.a,
+    lastUpdated: item.u,
+    currency: item.c,
+    price: item.p,
+    previousClose: item.pc,
+    lastTradeTime: item.lt
+});
 
-    // 2. DERIVED STATE
-    const lastUpdate = useMemo(() => {
-        const times = Object.values(marketData)
-            .map(d => d.lastUpdated)
-            .filter(t => t > 0);
-        return times.length ? new Date(Math.max(...times)) : null;
-    }, [marketData]);
+const compress = (item) => ({
+    h: compressMarketData(item.history),
+    f: item.historyFrom,
+    a: item.fullyLoadedAt,
+    c: item.currency,
+    p: item.price,
+    pc: item.previousClose,
+    lt: item.lastTradeTime,
+    u: item.lastUpdated
+});
 
-    // 3. Save Helper
-    const saveToCache = useCallback((newDataMap) => {
+const saveToCache = (updates, keep) => {
+    const store = readCache();
+    Object.entries(updates).forEach(([ticker, item]) => { store[ticker] = compress(item); });
+    try {
+        localStorage.setItem(CACHE_KEY, JSON.stringify(store));
+    } catch (e) {
+        console.warn('[MarketData] Cache full, dropping unused tickers', e);
+        Object.keys(store).filter(t => !keep.has(t)).forEach(t => { delete store[t]; });
         try {
-            const raw = localStorage.getItem(CACHE_KEY);
-            let store = raw ? JSON.parse(raw) : {};
-
-            Object.keys(newDataMap).forEach(ticker => {
-                store[ticker] = newDataMap[ticker];
-            });
-
-            try {
-                localStorage.setItem(CACHE_KEY, JSON.stringify(store));
-            } catch (e) {
-                if (e.name === 'QuotaExceededError') {
-                    const activeSet = new Set([...uniqueTickers, settings.benchmarkTicker]);
-                    const keys = Object.keys(store);
-                    for (const key of keys) {
-                        if (!activeSet.has(key) && !key.includes('DKK=X')) {
-                            delete store[key];
-                        }
-                    }
-                    localStorage.setItem(CACHE_KEY, JSON.stringify(store));
-                }
-            }
+            localStorage.setItem(CACHE_KEY, JSON.stringify(store));
         } catch (err) {
-            console.error("[MarketData] Save failed", err);
+            console.error('[MarketData] Save failed', err);
         }
-    }, [uniqueTickers, settings.benchmarkTicker]);
+    }
+};
 
-    // 4. Fetch Logic
+/** Appends recent closes, or returns null if they contradict what we have (e.g. after a stock split). */
+export const mergeHistory = (history, recent) => {
+    if (!recent.length) return history;
+    const known = new Map(history.slice(-20).map(p => [p.date, p.close]));
+    // The last known close may have been recorded mid-session, so it is allowed to differ.
+    const lastKnown = history.at(-1).date;
+    const overlap = recent.filter(p => known.has(p.date) && p.date !== lastKnown);
+    const agrees = overlap.length > 0 && overlap.every(p => Math.abs(p.close / known.get(p.date) - 1) < 0.005);
+    return agrees ? [...history.filter(p => p.date < recent[0].date), ...recent] : null;
+};
+
+const fetchQuote = async (ticker, from, cached) => {
+    const now = Date.now();
+    const canExtend = cached?.history?.length > 20 && cached.historyFrom <= from && now - cached.fullyLoadedAt < FULL_RELOAD_AFTER;
+    let result = null;
+    let history = null;
+    if (canExtend) {
+        const lastDate = new Date(cached.history.at(-1).date).getTime() / 1000;
+        result = await fetchChart(ticker, { from: lastDate - RECENT_DAYS * DAY_SECONDS });
+        history = mergeHistory(cached.history, parseHistory(result));
+    }
+    const isFull = !history;
+    if (isFull) {
+        result = await fetchChart(ticker, { from });
+        history = parseHistory(result);
+    }
+
+    // If the last candle is today's, the previous close is the one before it.
+    const { meta } = result;
+    const price = meta.regularMarketPrice;
+    const last = history.at(-1)?.close;
+    const lastIsToday = history.length >= 2 && Math.abs(last - price) / (price || 1) < 0.0001;
+    const previousClose = lastIsToday ? history.at(-2).close : last ?? meta.chartPreviousClose ?? meta.previousClose;
+
+    return {
+        history,
+        historyFrom: isFull ? from : cached.historyFrom,
+        fullyLoadedAt: isFull ? now : cached.fullyLoadedAt,
+        currency: meta.currency,
+        price,
+        previousClose,
+        lastTradeTime: meta.regularMarketTime,
+        lastUpdated: now
+    };
+};
+
+const isSameQuote = (a, b) => !!a && a.price === b.price && a.previousClose === b.previousClose
+    && a.lastTradeTime === b.lastTradeTime && a.history.length === b.history.length && a.historyFrom === b.historyFrom;
+
+/** Loads and refreshes prices for all tickers and currencies in use, cached in localStorage. */
+export default function useMarketData(txs, benchmarkTicker, uniqueTickers) {
+    const [marketData, setMarketData] = useState(() =>
+        Object.fromEntries(Object.entries(readCache()).filter(([, item]) => item?.h).map(([t, item]) => [t, inflate(item)])));
+    const [loading, setLoading] = useState(false);
+    // When each ticker was last checked. Kept apart from the data, so an unchanged price triggers no recalculation.
+    const [checkedAt, setCheckedAt] = useState(() =>
+        Object.fromEntries(Object.entries(marketData).map(([t, d]) => [t, d.lastUpdated || 0])));
+    const lastUpdate = useMemo(() => {
+        const latest = Math.max(0, ...Object.values(checkedAt));
+        return latest ? new Date(latest) : null;
+    }, [checkedAt]);
+
+    useEffect(() => localStorage.removeItem(OBSOLETE_CACHE_KEY), []);
+
+    const inFlight = useRef(new Set());
     const fetchMarketData = useCallback(async (force = false) => {
-        const currentHoldings = new Set();
-        const holdingMap = {};
+        const held = {};
+        const firstTraded = {};
         txs.forEach(t => {
-             if(!holdingMap[t.ticker]) holdingMap[t.ticker] = 0;
-             if(t.type === 'BUY') holdingMap[t.ticker] += t.qty;
-             if(t.type === 'SELL') holdingMap[t.ticker] -= t.qty;
+            firstTraded[t.ticker] ??= t.date.getTime() / 1000;
+            if (t.type === 'BUY' || t.type === 'SELL') held[t.ticker] = (held[t.ticker] || 0) + t.qty;
         });
-        Object.entries(holdingMap).forEach(([t, qty]) => {
-            if(Math.abs(qty) > 0.001) currentHoldings.add(t);
-        });
-
-        const activeSet = new Set(currentHoldings);
-        if (settings.benchmarkTicker) activeSet.add(settings.benchmarkTicker);
-
-        const usedCurrencies = [...new Set(txs.map(t => t.currency).filter(c => c && c !== 'DKK'))];
-        usedCurrencies.forEach(c => activeSet.add(`${c}DKK=X`));
-
-        const allTickers = [
-            ...uniqueTickers, 
-            ...usedCurrencies.map(c => `${c}DKK=X`), 
-            ...((settings.benchmarkTicker ? [settings.benchmarkTicker] : []))
-        ];
-        const uniqueList = [...new Set(allTickers)].filter(Boolean);
-
-        if (uniqueList.length === 0) return;
+        const currencies = [...new Set(txs.map(t => t.currency).filter(c => c && c !== 'DKK'))].map(fxTicker);
+        const active = new Set([
+            ...Object.keys(held).filter(t => Math.abs(held[t]) > 0.001),
+            ...currencies,
+            ...(benchmarkTicker ? [benchmarkTicker] : [])
+        ]);
+        const all = new Set([...uniqueTickers, ...active]);
 
         const now = Date.now();
-        const targets = [];
-
-        uniqueList.forEach(ticker => {
-            const cachedItem = marketData[ticker];
-            const lastUpd = cachedItem?.lastUpdated || 0;
-            const age = now - lastUpd;
-            const isActive = activeSet.has(ticker);
-            
-            let shouldFetch = false;
-            if (force) shouldFetch = true;
-            else if (!cachedItem) shouldFetch = true;
-            else if (isActive && age > STALE_THRESHOLD_ACTIVE) shouldFetch = true;
-            else if (!isActive && age > STALE_THRESHOLD_INACTIVE) shouldFetch = true;
-
-            if (shouldFetch) {
-                targets.push({ ticker, isActive });
-            }
+        const targets = [...all].filter(ticker => {
+            if (inFlight.current.has(ticker)) return false;
+            const age = now - (checkedAt[ticker] || 0);
+            return force || age > (active.has(ticker) ? STALE_ACTIVE : STALE_INACTIVE);
         });
+        if (targets.length === 0) return;
 
-        if (targets.length === 0) {
-            console.log("[MarketData] All data is fresh.");
-            return;
-        }
-
-        console.log(`[MarketData] Fetching ${targets.length} tickers...`, targets.map(t => t.ticker));
         setLoading(true);
-
-        const nowSec = Math.floor(Date.now() / 1000);
-        let globalStart = nowSec - (2 * 365 * 24 * 60 * 60); 
-        if (txs.length > 0) {
-            const firstTx = txs[0].date.getTime() / 1000;
-            globalStart = firstTx - (30 * 24 * 60 * 60);
-        }
-
-        const newCompressedData = {};
-        const newInflatedData = {};
-
-        await Promise.all(targets.map(async ({ ticker }) => {
+        targets.forEach(t => inFlight.current.add(t));
+        const defaultStart = txs.length ? txs[0].date.getTime() / 1000 : now / 1000 - 2 * 365 * DAY_SECONDS;
+        const checked = {};
+        const changed = {};
+        await Promise.all(targets.map(async (ticker) => {
+            const from = Math.floor((firstTraded[ticker] ?? defaultStart) - 30 * DAY_SECONDS);
+            const cached = marketData[ticker];
+            // Failures are stamped too, so delisted tickers aren't retried on every cycle.
+            checked[ticker] = Date.now();
             try {
-                let myStart = globalStart;
-                const firstTxForTicker = txs.find(t => t.ticker === ticker);
-                if (firstTxForTicker) {
-                    myStart = (firstTxForTicker.date.getTime() / 1000) - (30 * 24 * 60 * 60);
-                }
-
-                const proxy = 'https://yahoo-proxy.jespermosegaard.workers.dev/?url=';
-                const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?period1=${Math.floor(myStart)}&period2=${nowSec}&interval=1d&events=div`;
-                const res = await fetch(`${proxy}${encodeURIComponent(url)}`);
-                const json = await res.json();
-
-                if (json.chart?.result) {
-                    const result = json.chart.result[0];
-                    const meta = result.meta;
-                    const quotes = result.indicators.quote[0];
-                    const dates = result.timestamp || [];
-
-                    const cleanHistory = dates.map((t, i) => ({
-                        date: new Date(t * 1000).toISOString().split('T')[0],
-                        close: quotes.close[i] ? Number(quotes.close[i].toFixed(2)) : null
-                    })).filter(x => x.close != null);
-
-                    // --- STRICT REGULAR MARKET LOGIC ---
-                    // We now strictly use regularMarketPrice.
-                    // No checks for postMarket or preMarket.
-                    const livePrice = meta.regularMarketPrice;
-                    const lastTradeTime = meta.regularMarketTime;
-
-                    let prevClose = meta.chartPreviousClose || meta.previousClose;
-                    
-                    // Logic to ensure "History" doesn't duplicate "Today"
-                    // If Yahoo returns today's candle in history, use the one before it as prevClose
-                    if (cleanHistory.length >= 2) {
-                         const lastCandle = cleanHistory[cleanHistory.length - 1];
-                         const secondLastCandle = cleanHistory[cleanHistory.length - 2];
-                         const isLastCandleToday = Math.abs(lastCandle.close - livePrice) / (livePrice || 1) < 0.0001;
-                         if (isLastCandleToday) prevClose = secondLastCandle.close; else prevClose = lastCandle.close;
-                    } else if (cleanHistory.length === 1) prevClose = cleanHistory[0].close;
-
-                    const nowTs = Date.now();
-
-                    newCompressedData[ticker] = {
-                        h: compressMarketData(cleanHistory),
-                        c: meta.currency,
-                        p: livePrice,
-                        pc: prevClose,
-                        lt: lastTradeTime,
-                        u: nowTs 
-                    };
-
-                    newInflatedData[ticker] = {
-                        history: cleanHistory,
-                        currency: meta.currency,
-                        price: livePrice,
-                        previousClose: prevClose,
-                        lastTradeTime: lastTradeTime,
-                        lastUpdated: nowTs
-                    };
-                }
+                const quote = await fetchQuote(ticker, from, cached);
+                if (!isSameQuote(cached, quote)) changed[ticker] = quote;
             } catch (e) {
-                console.warn(`[MarketData] Failed to fetch ${ticker}`, e);
-                // Stamp a lastUpdated even on failure (keeping any prior data) so a
-                // permanently invalid/delisted ticker backs off according to the normal
-                // staleness rules instead of being retried on every single fetch cycle.
-                const existing = marketData[ticker];
-                const nowTs = Date.now();
-                newCompressedData[ticker] = {
-                    h: existing?.history ? compressMarketData(existing.history) : [],
-                    c: existing?.currency,
-                    p: existing?.price,
-                    pc: existing?.previousClose,
-                    lt: existing?.lastTradeTime,
-                    u: nowTs
-                };
-                newInflatedData[ticker] = { ...(existing || { history: [] }), lastUpdated: nowTs };
+                console.warn(`[MarketData] Failed to fetch ${ticker}:`, e.message);
+                if (!cached) changed[ticker] = { history: [], lastUpdated: checked[ticker] };
             }
         }));
-
-        if (Object.keys(newInflatedData).length > 0) {
-            setMarketData(prev => ({ ...prev, ...newInflatedData }));
-            saveToCache(newCompressedData);
+        targets.forEach(t => inFlight.current.delete(t));
+        setCheckedAt(prev => ({ ...prev, ...checked }));
+        if (Object.keys(changed).length > 0) {
+            setMarketData(prev => ({ ...prev, ...changed }));
+            saveToCache(changed, all);
         }
-        setLoading(false);
+        setLoading(inFlight.current.size > 0);
+    }, [txs, benchmarkTicker, uniqueTickers, marketData, checkedAt]);
 
-    }, [txs, settings, uniqueTickers, marketData, saveToCache]);
+    // The latest version is kept in a ref, because its identity changes with every fetch
+    // and would otherwise restart the interval below.
+    const latestFetch = useRef(fetchMarketData);
+    useEffect(() => { latestFetch.current = fetchMarketData; }, [fetchMarketData]);
+
+    const tickersKey = uniqueTickers.join(',');
+    useEffect(() => {
+        const refresh = () => { if (!document.hidden) latestFetch.current(); };
+        latestFetch.current();
+        const interval = setInterval(refresh, REFRESH_INTERVAL);
+        document.addEventListener('visibilitychange', refresh);
+        return () => {
+            clearInterval(interval);
+            document.removeEventListener('visibilitychange', refresh);
+        };
+    }, [tickersKey, benchmarkTicker]);
 
     return { marketData, loading, lastUpdate, fetchMarketData };
 }

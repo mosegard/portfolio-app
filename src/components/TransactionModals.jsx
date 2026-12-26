@@ -1,10 +1,33 @@
-import React, { useState, useRef, useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import ModalPortal from './ModalPortal';
 import FlatpickrDate from './FlatpickrDate';
-import { CURRENCY_OPTIONS, normalizeDate } from '../utils';
+import { CURRENCY_OPTIONS, createRowId, parseDanishNumber, todayDanish } from '../utils';
 
-const today = () => normalizeDate(new Date().toISOString().split('T')[0]);
+const inputCls = 'w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:border-blue-400 focus:ring-1 focus:ring-blue-100 outline-none';
+const selectCls = 'w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:border-blue-400 outline-none bg-white';
 
+// Written out in full, because Tailwind only generates classes it can find in the source.
+const THEMES = {
+    green: { icon: 'text-green-500', button: 'bg-green-600 hover:bg-green-700' },
+    red: { icon: 'text-red-500', button: 'bg-red-600 hover:bg-red-700' },
+    blue: { icon: 'text-blue-500', button: 'bg-blue-600 hover:bg-blue-700' },
+    yellow: { icon: 'text-yellow-500', button: 'bg-yellow-600 hover:bg-yellow-700' },
+    emerald: { icon: 'text-emerald-500', button: 'bg-emerald-600 hover:bg-emerald-700' }
+};
+
+const createRow = (fields) => ({
+    _id: createRowId(),
+    _createdAt: Date.now(),
+    'Price': 1, 'FxRate': 1, 'Commission': 0, 'Withheld Tax': 0,
+    ...fields
+});
+
+const useForm = (initial) => {
+    const [form, setForm] = useState(initial);
+    return [form, (key, value) => setForm(prev => ({ ...prev, [key]: value }))];
+};
+
+// ─── SHARED FIELDS ──────────────────────────────────────────────────
 const Field = ({ label, children }) => (
     <div className="space-y-1">
         <label className="text-xs font-medium text-gray-600">{label}</label>
@@ -12,30 +35,57 @@ const Field = ({ label, children }) => (
     </div>
 );
 
-const inputCls = "w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:border-blue-400 focus:ring-1 focus:ring-blue-100 outline-none";
-const selectCls = "w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:border-blue-400 outline-none bg-white";
+const AmountInput = ({ value, onChange, ...props }) => (
+    <input className={inputCls} inputMode="decimal" value={value} onChange={e => onChange(e.target.value)} {...props} />
+);
 
-// ─── TICKER COMBOBOX ────────────────────────────────────────────────
+const Select = ({ value, onChange, options }) => (
+    <select className={selectCls} value={value} onChange={e => onChange(e.target.value)}>
+        {options.map(o => <option key={o} value={o}>{o}</option>)}
+    </select>
+);
+
+const DateAndAccount = ({ form, set, accounts }) => (
+    <div className="grid grid-cols-2 gap-3">
+        <Field label="Date"><FlatpickrDate value={form.date} onChange={v => set('date', v)} /></Field>
+        <Field label="Account"><Select value={form.account} onChange={v => set('account', v)} options={accounts} /></Field>
+    </div>
+);
+
+const FormModal = ({ title, icon, theme, submitLabel, onSubmit, onClose, children }) => {
+    const handleSubmit = (e) => {
+        e.preventDefault();
+        onSubmit();
+        onClose();
+    };
+    return (
+        <ModalPortal onBackdropClick={onClose}>
+            <form onSubmit={handleSubmit} onClick={e => e.stopPropagation()} className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md space-y-4">
+                <h2 className="text-lg font-bold text-gray-800 flex items-center gap-2">
+                    <i className={`ph ${icon} ${THEMES[theme].icon}`}></i> {title}
+                </h2>
+                {children}
+                <div className="flex gap-2 pt-2">
+                    <button type="submit" className={`flex-1 py-2 rounded-lg text-white font-medium ${THEMES[theme].button}`}>{submitLabel}</button>
+                    <button type="button" onClick={onClose} className="px-4 py-2 text-gray-500 hover:text-gray-700">Cancel</button>
+                </div>
+            </form>
+        </ModalPortal>
+    );
+};
+
 const TickerCombobox = ({ value, onChange, tickers = [] }) => {
     const [open, setOpen] = useState(false);
-    const [focused, setFocused] = useState(false);
     const wrapperRef = useRef(null);
-
-    const filtered = tickers.filter(t =>
-        t.toLowerCase().includes(value.toLowerCase())
-    );
+    const filtered = tickers.filter(t => t.toLowerCase().includes(value.toLowerCase()));
 
     useEffect(() => {
         const handleClick = (e) => {
-            if (wrapperRef.current && !wrapperRef.current.contains(e.target)) {
-                setOpen(false);
-            }
+            if (!wrapperRef.current?.contains(e.target)) setOpen(false);
         };
         document.addEventListener('mousedown', handleClick);
         return () => document.removeEventListener('mousedown', handleClick);
     }, []);
-
-    const showList = open && filtered.length > 0;
 
     return (
         <div ref={wrapperRef} className="relative">
@@ -44,8 +94,7 @@ const TickerCombobox = ({ value, onChange, tickers = [] }) => {
                     className={`${inputCls} rounded-r-none border-r-0`}
                     value={value}
                     onChange={e => { onChange(e.target.value); setOpen(true); }}
-                    onFocus={() => { setFocused(true); setOpen(true); }}
-                    onBlur={() => setFocused(false)}
+                    onFocus={() => setOpen(true)}
                     placeholder="e.g. AAPL"
                     required
                 />
@@ -58,7 +107,7 @@ const TickerCombobox = ({ value, onChange, tickers = [] }) => {
                     <i className={`ph ph-caret-${open ? 'up' : 'down'} text-sm`}></i>
                 </button>
             </div>
-            {showList && (
+            {open && filtered.length > 0 && (
                 <div className="absolute z-50 mt-1 w-full bg-white border border-gray-200 rounded-lg shadow-lg max-h-40 overflow-auto">
                     {filtered.map(t => (
                         <button
@@ -76,416 +125,164 @@ const TickerCombobox = ({ value, onChange, tickers = [] }) => {
     );
 };
 
-// ─── BUY / SELL MODAL ──────────────────────────────────────────────
-export const BuySellModal = ({ type, onClose, onSubmit, accounts, tickers = [], filterAccount, defaultCurrency }) => {
+// ─── MODALS ─────────────────────────────────────────────────────────
+export const BuySellModal = ({ type, onClose, onSubmit, accounts, accountCurrencies, tickers, initialAccount }) => {
     const isSell = type === 'sell';
-    const [form, setForm] = useState({
-        date: today(),
-        account: filterAccount !== 'All' ? filterAccount : (accounts[0] || ''),
-        assetType: 'Stock',
-        ticker: '',
-        qty: '',
-        price: '',
-        currency: defaultCurrency,
-        fxRate: '1',
-        commission: '',
+    const [form, set] = useForm({
+        date: todayDanish(), account: initialAccount, assetType: 'Stock', ticker: '',
+        qty: '', price: '', currency: accountCurrencies[initialAccount] || 'DKK', fxRate: '1', commission: ''
     });
 
-    const set = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
-
-    const handleSubmit = (e) => {
-        e.preventDefault();
-        const qty = parseFloat(form.qty.replace(',', '.')) || 0;
-        const price = parseFloat(form.price.replace(',', '.')) || 0;
-        const fxRate = parseFloat(form.fxRate.replace(',', '.')) || 1;
-        const commission = parseFloat(form.commission.replace(',', '.')) || 0;
-
-        onSubmit([{
-            _id: crypto.randomUUID(),
-            _createdAt: Date.now(),
+    const submit = () => {
+        const ticker = form.ticker.toUpperCase().trim();
+        const qty = Math.abs(parseDanishNumber(form.qty));
+        onSubmit([createRow({
             'Date': form.date,
             'Type': form.assetType,
-            'Ticker': form.ticker.toUpperCase().trim(),
-            'Qty': isSell ? -Math.abs(qty) : Math.abs(qty),
-            'Price': price,
-            'FxRate': fxRate,
-            'Commission': commission,
-            'Withheld Tax': 0,
+            'Ticker': ticker,
+            'Qty': isSell ? -qty : qty,
+            'Price': parseDanishNumber(form.price),
+            'FxRate': parseDanishNumber(form.fxRate) || 1,
+            'Commission': parseDanishNumber(form.commission),
             'Currency': form.currency,
             'Account': form.account,
-            'Note': `${isSell ? 'Sell' : 'Buy'} ${form.ticker.toUpperCase().trim()}`
-        }]);
-        onClose();
+            'Note': `${isSell ? 'Sell' : 'Buy'} ${ticker}`
+        })]);
     };
 
     return (
-        <ModalPortal onBackdropClick={onClose}>
-            <form onSubmit={handleSubmit} onClick={e => e.stopPropagation()} className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md space-y-4">
-                <h2 className="text-lg font-bold text-gray-800 flex items-center gap-2">
-                    <i className={`ph ${isSell ? 'ph-arrow-down-right' : 'ph-arrow-up-right'} ${isSell ? 'text-red-500' : 'text-green-500'}`}></i>
-                    {isSell ? 'Sell' : 'Buy'} Stock/ETF
-                </h2>
-
-                <div className="grid grid-cols-2 gap-3">
-                    <Field label="Date">
-                        <FlatpickrDate value={form.date} onChange={v => set('date', v)} />
-                    </Field>
-                    <Field label="Account">
-                        <select className={selectCls} value={form.account} onChange={e => set('account', e.target.value)}>
-                            {accounts.map(a => <option key={a} value={a}>{a}</option>)}
-                        </select>
-                    </Field>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                    <Field label="Asset Type">
-                        <select className={selectCls} value={form.assetType} onChange={e => set('assetType', e.target.value)}>
-                            <option value="Stock">Stock</option>
-                            <option value="ETF">ETF</option>
-                        </select>
-                    </Field>
-                    <Field label="Ticker">
-                        <TickerCombobox value={form.ticker} onChange={v => set('ticker', v)} tickers={tickers} />
-                    </Field>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                    <Field label="Quantity">
-                        <input className={inputCls} inputMode="decimal" value={form.qty} onChange={e => set('qty', e.target.value)} placeholder="0" required />
-                    </Field>
-                    <Field label="Price per unit">
-                        <input className={inputCls} inputMode="decimal" value={form.price} onChange={e => set('price', e.target.value)} placeholder="0,00" required />
-                    </Field>
-                </div>
-
-                <div className="grid grid-cols-3 gap-3">
-                    <Field label="Currency">
-                        <select className={selectCls} value={form.currency} onChange={e => set('currency', e.target.value)}>
-                            {CURRENCY_OPTIONS.map(c => <option key={c} value={c}>{c}</option>)}
-                        </select>
-                    </Field>
-                    <Field label="FX Rate">
-                        <input className={inputCls} inputMode="decimal" value={form.fxRate} onChange={e => set('fxRate', e.target.value)} />
-                    </Field>
-                    <Field label="Commission">
-                        <input className={inputCls} inputMode="decimal" value={form.commission} onChange={e => set('commission', e.target.value)} placeholder="0" />
-                    </Field>
-                </div>
-
-                <div className="flex gap-2 pt-2">
-                    <button type="submit" className={`flex-1 py-2 rounded-lg text-white font-medium ${isSell ? 'bg-red-600 hover:bg-red-700' : 'bg-green-600 hover:bg-green-700'}`}>
-                        {isSell ? 'Sell' : 'Buy'}
-                    </button>
-                    <button type="button" onClick={onClose} className="px-4 py-2 text-gray-500 hover:text-gray-700">Cancel</button>
-                </div>
-            </form>
-        </ModalPortal>
+        <FormModal title={`${isSell ? 'Sell' : 'Buy'} Stock/ETF`} icon={isSell ? 'ph-arrow-down-right' : 'ph-arrow-up-right'} theme={isSell ? 'red' : 'green'} submitLabel={isSell ? 'Sell' : 'Buy'} onSubmit={submit} onClose={onClose}>
+            <DateAndAccount form={form} set={set} accounts={accounts} />
+            <div className="grid grid-cols-2 gap-3">
+                <Field label="Asset Type"><Select value={form.assetType} onChange={v => set('assetType', v)} options={['Stock', 'ETF']} /></Field>
+                <Field label="Ticker"><TickerCombobox value={form.ticker} onChange={v => set('ticker', v)} tickers={tickers} /></Field>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+                <Field label="Quantity"><AmountInput value={form.qty} onChange={v => set('qty', v)} placeholder="0" required /></Field>
+                <Field label="Price per unit"><AmountInput value={form.price} onChange={v => set('price', v)} placeholder="0,00" required /></Field>
+            </div>
+            <div className="grid grid-cols-3 gap-3">
+                <Field label="Currency"><Select value={form.currency} onChange={v => set('currency', v)} options={CURRENCY_OPTIONS} /></Field>
+                <Field label="FX Rate"><AmountInput value={form.fxRate} onChange={v => set('fxRate', v)} /></Field>
+                <Field label="Commission"><AmountInput value={form.commission} onChange={v => set('commission', v)} placeholder="0" /></Field>
+            </div>
+        </FormModal>
     );
 };
 
-// ─── CASH TRANSFER MODAL ────────────────────────────────────────────
-export const CashTransferModal = ({ onClose, onSubmit, accounts, filterAccount, config, detectedCurrencies }) => {
-    const getCurrency = (acc) => (config.currencies[acc] || detectedCurrencies[acc] || 'DKK').toUpperCase();
+/** DKK per unit of foreign currency implied by an exchange, or null if neither side is DKK. */
+const impliedRate = (from, to) => {
+    if (from.currency === to.currency || !from.amount || !to.amount) return null;
+    if (from.currency === 'DKK') return from.amount / to.amount;
+    if (to.currency === 'DKK') return to.amount / from.amount;
+    return null;
+};
 
-    const initFrom = filterAccount !== 'All' ? filterAccount : (accounts[0] || '');
-    const initTo = accounts.length > 1 ? accounts.find(a => a !== initFrom) || '' : '';
-
-    const [form, setForm] = useState({
-        date: today(),
-        fromAccount: initFrom,
-        toAccount: initTo,
-        toExternal: false,
-        fromAmount: '',
-        toAmount: '',
+export const CashTransferModal = ({ onClose, onSubmit, accounts, accountCurrencies, initialAccount }) => {
+    const [form, set] = useForm({
+        date: todayDanish(), fromAccount: initialAccount, toAccount: '',
+        toExternal: false, fromAmount: '', toAmount: ''
     });
 
-    const set = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
+    const currencyOf = (account) => accountCurrencies[account] || 'DKK';
+    const targets = accounts.filter(a => a !== form.fromAccount);
+    const toAccount = targets.includes(form.toAccount) ? form.toAccount : targets[0] || '';
+    const from = { currency: currencyOf(form.fromAccount), amount: Math.abs(parseDanishNumber(form.fromAmount)) };
+    const toCurrency = toAccount ? currencyOf(toAccount) : from.currency;
+    const sameCurrency = from.currency === toCurrency;
+    const to = { currency: toCurrency, amount: sameCurrency ? from.amount : Math.abs(parseDanishNumber(form.toAmount)) };
+    const rate = form.toExternal ? null : impliedRate(from, to);
 
-    const fromCurrency = getCurrency(form.fromAccount);
-    const toCurrency = form.toAccount ? getCurrency(form.toAccount) : fromCurrency;
-    const sameCurrency = fromCurrency === toCurrency;
-
-    // Compute implied FxRate for cross-currency transfers
-    const fromAmtPreview = parseFloat((form.fromAmount || '').replace(',', '.')) || 0;
-    const toAmtPreview = parseFloat((form.toAmount || '').replace(',', '.')) || 0;
-    const impliedRate = !sameCurrency && fromAmtPreview > 0 && toAmtPreview > 0
-        ? (fromCurrency === 'DKK' ? fromAmtPreview / toAmtPreview
-           : toCurrency === 'DKK' ? toAmtPreview / fromAmtPreview
-           : null)
-        : null;
-    const impliedForeignCur = fromCurrency === 'DKK' ? toCurrency : toCurrency === 'DKK' ? fromCurrency : null;
-
-    const handleSubmit = (e) => {
-        e.preventDefault();
-        const fromAmt = parseFloat(form.fromAmount.replace(',', '.')) || 0;
-        const toAmt = sameCurrency ? fromAmt : (parseFloat(form.toAmount.replace(',', '.')) || fromAmt);
-        const now = Date.now();
-
-        // Calculate FxRate for non-DKK sides
-        let fromFx = 1, toFx = 1;
-        if (!sameCurrency && fromAmt > 0 && toAmt > 0) {
-            if (fromCurrency === 'DKK') {
-                toFx = fromAmt / toAmt;  // DKK per 1 foreign unit
-            } else if (toCurrency === 'DKK') {
-                fromFx = toAmt / fromAmt;  // DKK per 1 foreign unit
-            }
-        }
-
-        const rows = [];
-
-        // Outgoing from source account (negative qty)
-        rows.push({
-            _id: crypto.randomUUID(),
-            _createdAt: now,
-            'Date': form.date,
-            'Type': 'Cash',
-            'Ticker': fromCurrency,
-            'Qty': -Math.abs(fromAmt),
-            'Price': 1,
-            'FxRate': fromFx,
-            'Commission': 0,
-            'Withheld Tax': 0,
-            'Currency': fromCurrency,
-            'Account': form.fromAccount,
-            'Note': form.toExternal ? `Transfer out (external)` : `Transfer to ${form.toAccount}`
+    const submit = () => {
+        const cashRow = (account, { currency }, qty, note) => createRow({
+            'Date': form.date, 'Type': 'Cash', 'Ticker': currency, 'Qty': qty, 'Currency': currency,
+            'FxRate': currency === 'DKK' ? 1 : rate || 1, 'Account': account, 'Note': note
         });
-
-        // Incoming to destination (only if not external)
-        if (!form.toExternal && form.toAccount) {
-            rows.push({
-                _id: crypto.randomUUID(),
-                _createdAt: now + 1,
-                'Date': form.date,
-                'Type': 'Cash',
-                'Ticker': toCurrency,
-                'Qty': Math.abs(toAmt),
-                'Price': 1,
-                'FxRate': toFx,
-                'Commission': 0,
-                'Withheld Tax': 0,
-                'Currency': toCurrency,
-                'Account': form.toAccount,
-                'Note': `Transfer from ${form.fromAccount}`
-            });
-        }
-
+        const isInternal = !form.toExternal && toAccount;
+        const rows = [cashRow(form.fromAccount, from, -from.amount, isInternal ? `Transfer to ${toAccount}` : 'Transfer out (external)')];
+        if (isInternal) rows.push(cashRow(toAccount, to, to.amount, `Transfer from ${form.fromAccount}`));
         onSubmit(rows);
-        onClose();
     };
 
     return (
-        <ModalPortal onBackdropClick={onClose}>
-            <form onSubmit={handleSubmit} onClick={e => e.stopPropagation()} className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md space-y-4">
-                <h2 className="text-lg font-bold text-gray-800 flex items-center gap-2">
-                    <i className="ph ph-arrows-left-right text-blue-500"></i>
-                    Cash Transfer
-                </h2>
-
-                <Field label="Date">
-                    <FlatpickrDate value={form.date} onChange={v => set('date', v)} />
-                </Field>
-
+        <FormModal title="Cash Transfer" icon="ph-arrows-left-right" theme="blue" submitLabel="Transfer" onSubmit={submit} onClose={onClose}>
+            <Field label="Date"><FlatpickrDate value={form.date} onChange={v => set('date', v)} /></Field>
+            <div className="grid grid-cols-2 gap-3">
+                <Field label="From Account"><Select value={form.fromAccount} onChange={v => set('fromAccount', v)} options={accounts} /></Field>
+                <Field label={`Amount (${from.currency})`}><AmountInput value={form.fromAmount} onChange={v => set('fromAmount', v)} placeholder="0,00" required /></Field>
+            </div>
+            <label className="flex items-center gap-2 text-sm text-gray-600 cursor-pointer">
+                <input type="checkbox" className="accent-blue-600" checked={form.toExternal} onChange={e => set('toExternal', e.target.checked)} />
+                Transfer to external (withdrawal)
+            </label>
+            {!form.toExternal && (
                 <div className="grid grid-cols-2 gap-3">
-                    <Field label="From Account">
-                        <select className={selectCls} value={form.fromAccount} onChange={e => set('fromAccount', e.target.value)}>
-                            {accounts.map(a => <option key={a} value={a}>{a}</option>)}
-                        </select>
-                    </Field>
-                    <Field label={`Amount (${fromCurrency})`}>
-                        <input className={inputCls} inputMode="decimal" value={form.fromAmount} onChange={e => set('fromAmount', e.target.value)} placeholder="0,00" required />
-                    </Field>
+                    <Field label="To Account"><Select value={toAccount} onChange={v => set('toAccount', v)} options={targets} /></Field>
+                    {!sameCurrency && (
+                        <Field label={`Amount received (${toCurrency})`}><AmountInput value={form.toAmount} onChange={v => set('toAmount', v)} placeholder="0,00" required /></Field>
+                    )}
                 </div>
-
-                <label className="flex items-center gap-2 text-sm text-gray-600 cursor-pointer">
-                    <input type="checkbox" className="accent-blue-600" checked={form.toExternal} onChange={e => set('toExternal', e.target.checked)} />
-                    Transfer to external (withdrawal)
-                </label>
-
-                {!form.toExternal && (
-                    <div className="grid grid-cols-2 gap-3">
-                        <Field label="To Account">
-                            <select className={selectCls} value={form.toAccount} onChange={e => set('toAccount', e.target.value)}>
-                                {accounts.filter(a => a !== form.fromAccount).map(a => <option key={a} value={a}>{a}</option>)}
-                            </select>
-                        </Field>
-                        {!sameCurrency && (
-                            <Field label={`Amount received (${toCurrency})`}>
-                                <input className={inputCls} inputMode="decimal" value={form.toAmount} onChange={e => set('toAmount', e.target.value)} placeholder="0,00" required />
-                            </Field>
-                        )}
-                    </div>
-                )}
-
-                {impliedRate && impliedForeignCur && (
-                    <div className="flex items-center gap-2 px-3 py-2 bg-blue-50 rounded-lg text-sm text-blue-700">
-                        <i className="ph ph-arrows-left-right"></i>
-                        <span>Implied rate: <span className="font-mono font-medium">{impliedRate.toFixed(4)}</span> DKK per 1 {impliedForeignCur}</span>
-                    </div>
-                )}
-
-                <div className="flex gap-2 pt-2">
-                    <button type="submit" className="flex-1 py-2 rounded-lg text-white font-medium bg-blue-600 hover:bg-blue-700">Transfer</button>
-                    <button type="button" onClick={onClose} className="px-4 py-2 text-gray-500 hover:text-gray-700">Cancel</button>
+            )}
+            {rate && (
+                <div className="flex items-center gap-2 px-3 py-2 bg-blue-50 rounded-lg text-sm text-blue-700">
+                    <i className="ph ph-arrows-left-right"></i>
+                    <span>Implied rate: <span className="font-mono font-medium">{rate.toFixed(4)}</span> DKK per 1 {from.currency === 'DKK' ? toCurrency : from.currency}</span>
                 </div>
-            </form>
-        </ModalPortal>
+            )}
+        </FormModal>
     );
 };
 
-// ─── DIVIDEND MODAL ─────────────────────────────────────────────────
-export const DividendModal = ({ onClose, onSubmit, accounts, tickers = [], filterAccount, defaultCurrency }) => {
-    const [form, setForm] = useState({
-        date: today(),
-        account: filterAccount !== 'All' ? filterAccount : (accounts[0] || ''),
-        ticker: '',
-        amount: '',
-        currency: defaultCurrency,
-        fxRate: '1',
-        withheldTax: '',
+export const DividendModal = ({ onClose, onSubmit, accounts, accountCurrencies, tickers, initialAccount }) => {
+    const [form, set] = useForm({
+        date: todayDanish(), account: initialAccount, ticker: '',
+        amount: '', currency: accountCurrencies[initialAccount] || 'DKK', fxRate: '1', withheldTax: ''
     });
 
-    const set = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
-
-    const handleSubmit = (e) => {
-        e.preventDefault();
-        const amount = parseFloat(form.amount.replace(',', '.')) || 0;
-        const fxRate = parseFloat(form.fxRate.replace(',', '.')) || 1;
-        const tax = parseFloat(form.withheldTax.replace(',', '.')) || 0;
-
-        onSubmit([{
-            _id: crypto.randomUUID(),
-            _createdAt: Date.now(),
+    const submit = () => {
+        const ticker = form.ticker.toUpperCase().trim();
+        onSubmit([createRow({
             'Date': form.date,
             'Type': 'Dividend',
-            'Ticker': form.ticker.toUpperCase().trim(),
-            'Qty': amount,
-            'Price': 1,
-            'FxRate': fxRate,
-            'Commission': 0,
-            'Withheld Tax': tax,
+            'Ticker': ticker,
+            'Qty': parseDanishNumber(form.amount),
+            'FxRate': parseDanishNumber(form.fxRate) || 1,
+            'Withheld Tax': parseDanishNumber(form.withheldTax),
             'Currency': form.currency,
             'Account': form.account,
-            'Note': `Dividend ${form.ticker.toUpperCase().trim()}`
-        }]);
-        onClose();
+            'Note': `Dividend ${ticker}`
+        })]);
     };
 
     return (
-        <ModalPortal onBackdropClick={onClose}>
-            <form onSubmit={handleSubmit} onClick={e => e.stopPropagation()} className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md space-y-4">
-                <h2 className="text-lg font-bold text-gray-800 flex items-center gap-2">
-                    <i className="ph ph-coins text-yellow-500"></i>
-                    Dividend
-                </h2>
-
-                <div className="grid grid-cols-2 gap-3">
-                    <Field label="Date">
-                        <FlatpickrDate value={form.date} onChange={v => set('date', v)} />
-                    </Field>
-                    <Field label="Account">
-                        <select className={selectCls} value={form.account} onChange={e => set('account', e.target.value)}>
-                            {accounts.map(a => <option key={a} value={a}>{a}</option>)}
-                        </select>
-                    </Field>
-                </div>
-
-                <Field label="Ticker">
-                    <TickerCombobox value={form.ticker} onChange={v => set('ticker', v)} tickers={tickers} />
-                </Field>
-
-                <div className="grid grid-cols-2 gap-3">
-                    <Field label="Total Dividend Amount">
-                        <input className={inputCls} inputMode="decimal" value={form.amount} onChange={e => set('amount', e.target.value)} placeholder="0,00" required />
-                    </Field>
-                    <Field label="Withheld Tax">
-                        <input className={inputCls} inputMode="decimal" value={form.withheldTax} onChange={e => set('withheldTax', e.target.value)} placeholder="0" />
-                    </Field>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                    <Field label="Currency">
-                        <select className={selectCls} value={form.currency} onChange={e => set('currency', e.target.value)}>
-                            {CURRENCY_OPTIONS.map(c => <option key={c} value={c}>{c}</option>)}
-                        </select>
-                    </Field>
-                    <Field label="FX Rate">
-                        <input className={inputCls} inputMode="decimal" value={form.fxRate} onChange={e => set('fxRate', e.target.value)} />
-                    </Field>
-                </div>
-
-                <div className="flex gap-2 pt-2">
-                    <button type="submit" className="flex-1 py-2 rounded-lg text-white font-medium bg-yellow-600 hover:bg-yellow-700">Add Dividend</button>
-                    <button type="button" onClick={onClose} className="px-4 py-2 text-gray-500 hover:text-gray-700">Cancel</button>
-                </div>
-            </form>
-        </ModalPortal>
+        <FormModal title="Dividend" icon="ph-coins" theme="yellow" submitLabel="Add Dividend" onSubmit={submit} onClose={onClose}>
+            <DateAndAccount form={form} set={set} accounts={accounts} />
+            <Field label="Ticker"><TickerCombobox value={form.ticker} onChange={v => set('ticker', v)} tickers={tickers} /></Field>
+            <div className="grid grid-cols-2 gap-3">
+                <Field label="Total Dividend Amount"><AmountInput value={form.amount} onChange={v => set('amount', v)} placeholder="0,00" required /></Field>
+                <Field label="Withheld Tax"><AmountInput value={form.withheldTax} onChange={v => set('withheldTax', v)} placeholder="0" /></Field>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+                <Field label="Currency"><Select value={form.currency} onChange={v => set('currency', v)} options={CURRENCY_OPTIONS} /></Field>
+                <Field label="FX Rate"><AmountInput value={form.fxRate} onChange={v => set('fxRate', v)} /></Field>
+            </div>
+        </FormModal>
     );
 };
 
-// ─── INTEREST MODAL ─────────────────────────────────────────────────
-export const InterestModal = ({ onClose, onSubmit, accounts, filterAccount, config, detectedCurrencies }) => {
-    const getCurrency = (acc) => (config.currencies[acc] || detectedCurrencies[acc] || 'DKK').toUpperCase();
-    const initAccount = filterAccount !== 'All' ? filterAccount : (accounts[0] || '');
+export const InterestModal = ({ onClose, onSubmit, accounts, accountCurrencies, initialAccount }) => {
+    const [form, set] = useForm({ date: todayDanish(), account: initialAccount, amount: '' });
+    const currency = accountCurrencies[form.account] || 'DKK';
 
-    const [form, setForm] = useState({
-        date: today(),
-        account: initAccount,
-        amount: '',
-    });
-
-    const set = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
-    const currency = getCurrency(form.account);
-
-    const handleSubmit = (e) => {
-        e.preventDefault();
-        const amount = parseFloat(form.amount.replace(',', '.')) || 0;
-
-        onSubmit([{
-            _id: crypto.randomUUID(),
-            _createdAt: Date.now(),
-            'Date': form.date,
-            'Type': 'Cash',
-            'Ticker': currency,
-            'Qty': amount,
-            'Price': 1,
-            'FxRate': 1,
-            'Commission': 0,
-            'Withheld Tax': 0,
-            'Currency': currency,
-            'Account': form.account,
-            'Note': 'Interest'
-        }]);
-        onClose();
-    };
+    const submit = () => onSubmit([createRow({
+        'Date': form.date, 'Type': 'Cash', 'Ticker': currency, 'Qty': parseDanishNumber(form.amount),
+        'Currency': currency, 'Account': form.account, 'Note': 'Interest'
+    })]);
 
     return (
-        <ModalPortal onBackdropClick={onClose}>
-            <form onSubmit={handleSubmit} onClick={e => e.stopPropagation()} className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md space-y-4">
-                <h2 className="text-lg font-bold text-gray-800 flex items-center gap-2">
-                    <i className="ph ph-percent text-emerald-500"></i>
-                    Interest
-                </h2>
-
-                <div className="grid grid-cols-2 gap-3">
-                    <Field label="Date">
-                        <FlatpickrDate value={form.date} onChange={v => set('date', v)} />
-                    </Field>
-                    <Field label="Account">
-                        <select className={selectCls} value={form.account} onChange={e => set('account', e.target.value)}>
-                            {accounts.map(a => <option key={a} value={a}>{a}</option>)}
-                        </select>
-                    </Field>
-                </div>
-
-                <Field label={`Amount (${currency})`}>
-                    <input className={inputCls} inputMode="decimal" value={form.amount} onChange={e => set('amount', e.target.value)} placeholder="0,00" required />
-                </Field>
-
-                <div className="flex gap-2 pt-2">
-                    <button type="submit" className="flex-1 py-2 rounded-lg text-white font-medium bg-emerald-600 hover:bg-emerald-700">Add Interest</button>
-                    <button type="button" onClick={onClose} className="px-4 py-2 text-gray-500 hover:text-gray-700">Cancel</button>
-                </div>
-            </form>
-        </ModalPortal>
+        <FormModal title="Interest" icon="ph-percent" theme="emerald" submitLabel="Add Interest" onSubmit={submit} onClose={onClose}>
+            <DateAndAccount form={form} set={set} accounts={accounts} />
+            <Field label={`Amount (${currency})`}><AmountInput value={form.amount} onChange={v => set('amount', v)} placeholder="0,00" required /></Field>
+        </FormModal>
     );
 };

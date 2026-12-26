@@ -1,8 +1,9 @@
 import { useState } from 'react';
 import ModalPortal from '../ModalPortal';
 import { formatCurrencyNoDecimals } from '../../utils';
+import { getPositionValue, getPositionValueWithPrev, isActivePosition, isTradedToday } from '../../valuation';
 
-export const AllocationModal = ({ onClose, portfolio, marketData, getFxRate }) => {
+export const AllocationModal = ({ onClose, portfolio, marketData }) => {
     const [allocationMode, setAllocationMode] = useState('currency');
 
     const mapCurrencyToCountry = (cur) => {
@@ -14,12 +15,8 @@ export const AllocationModal = ({ onClose, portfolio, marketData, getFxRate }) =
     const alloc = new Map();
     let total = 0;
     Object.values(portfolio).forEach(p => {
-        if (Math.abs(p.qty) < 0.01) return;
-        const m = marketData[p.ticker] || {};
-        const price = m.price ?? m.previousClose ?? 0;
-        const fx = getFxRate(p.cur);
-        const val = p.qty * price * fx;
-        
+        if (!isActivePosition(p)) return;
+        const val = getPositionValue(p, marketData);
         total += val;
         let key = p.ticker;
         if (allocationMode === 'currency') key = p.cur || 'DKK';
@@ -137,7 +134,7 @@ export const GainModal = ({ onClose, breakdown, total }) => (
     </ModalPortal>
 );
 
-export const MoversModal = ({ onClose, portfolio, marketData, getPositionValueWithPrev }) => (
+export const MoversModal = ({ onClose, portfolio, marketData }) => (
     <ModalPortal onBackdropClick={onClose}>
         <div className="bg-white rounded-xl shadow-2xl max-w-sm w-full overflow-hidden animate-in zoom-in-95 duration-200" onClick={e => e.stopPropagation()}>
             <div className="p-4 border-b border-gray-100 flex justify-between items-center bg-gray-50">
@@ -147,14 +144,10 @@ export const MoversModal = ({ onClose, portfolio, marketData, getPositionValueWi
             <div className="p-4 space-y-3">
                 {(() => {
                     if (!portfolio || !marketData) return <div className="text-center text-gray-400 italic py-8">Ingen aktive bevægelser i dag.</div>;
-                    const now = new Date();
                     const tickerMap = {};
                     Object.values(portfolio).forEach(p => {
-                        const m = marketData[p.ticker] || {};
-                        const lastTrade = new Date((m.lastTradeTime || 0) * 1000);
-                        const isToday = lastTrade.getDate() === now.getDate() && lastTrade.getMonth() === now.getMonth() && lastTrade.getFullYear() === now.getFullYear();
-                        if (!isToday) return;
-                        const { val, prevVal } = getPositionValueWithPrev(p);
+                        if (!isActivePosition(p) || !isTradedToday(marketData[p.ticker])) return;
+                        const { val, prevVal } = getPositionValueWithPrev(p, marketData);
                         const absMove = val - prevVal;
                         if (!tickerMap[p.ticker]) tickerMap[p.ticker] = { ticker: p.ticker, absMove: 0, totalPrevVal: 0 };
                         tickerMap[p.ticker].absMove += absMove;

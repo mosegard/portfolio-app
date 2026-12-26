@@ -1,346 +1,30 @@
-import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
-import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, ReferenceLine, ReferenceArea, LineChart, Line } from 'recharts';
+import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef } from 'react';
 import ModalPortal from '../ModalPortal';
-import { formatCurrency, formatCurrencyNoDecimals } from '../../utils';
+import AnimatedValue from '../dashboard/AnimatedValue';
+import RangeSelector from '../dashboard/RangeSelector';
+import TickerSelector from '../dashboard/TickerSelector';
+import { SERIES_COLORS, YOY_COLORS } from '../dashboard/chartTheme';
+import { formatCurrencyNoDecimals } from '../../utils';
 import useDashboardChartData from '../../hooks/useDashboardChartData';
 import { AllocationModal, LiquidationModal, GainModal, MoversModal, TaxBreakdownModal } from './DashboardModals';
 
-// --- Period Range Selector (dropdown on mobile, pills on desktop) ---
-const RangeSelector = ({ value, onChange, years }) => {
-    const ranges = [
-        { key: '1M', label: '1M' },
-        { key: '3M', label: '3M' },
-        { key: 'YTD', label: 'ÅTD' },
-        { key: '1Y', label: '1Å' },
-        { key: '2Y', label: '2Å' },
-        { key: '3Y', label: '3Å' },
-        { key: 'ALL', label: 'Max' },
-    ];
-    const isCustom = value === 'CUSTOM';
-    const isYear = !isCustom && !ranges.find(r => r.key === value);
-    const displayLabel = ranges.find(r => r.key === value)?.label || value;
+// The chart library is by far the largest part of the app, so the figures don't wait for it.
+// Its download starts right away though, in parallel.
+const performanceChart = import('../dashboard/PerformanceChart');
+const PerformanceChart = lazy(() => performanceChart);
+const YearOverYearChart = lazy(() => import('../dashboard/YearOverYearChart'));
 
-    return (
-        <div className="flex items-center gap-1">
-            {/* Mobile dropdown */}
-            <div className="relative sm:hidden">
-                <select
-                    className="appearance-none pl-2 pr-5 py-1 text-[11px] font-bold rounded-md bg-gray-100 text-gray-800 cursor-pointer focus:outline-none border-0"
-                    value={value}
-                    onChange={e => onChange(e.target.value)}
-                >
-                    {ranges.map(r => <option key={r.key} value={r.key}>{r.label}</option>)}
-                    {years.map(y => <option key={y} value={y}>{y}</option>)}
-                </select>
-                <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-1">
-                    <i className="ph ph-caret-down text-[9px] text-gray-600"></i>
-                </div>
-            </div>
+const BENCHMARKS = [
+    { label: 'Ingen', ticker: '' },
+    { label: 'ACWI', ticker: 'SPYY.DE' },
+    { label: 'World', ticker: 'URTH' },
+    { label: 'Europa', ticker: 'XEU.TO' },
+    { label: 'S&P 500', ticker: '^GSPC' },
+    { label: 'NASDAQ', ticker: '^NDX' },
+    { label: 'Dow Jones', ticker: '^DJI' },
+    { label: 'C25', ticker: '^OMXC25' },
+];
 
-            {/* Desktop pills */}
-            <div className="hidden sm:flex items-center gap-1 flex-wrap">
-                {isCustom && (
-                    <button className="px-2.5 py-1 text-[11px] font-bold rounded-md bg-blue-600 text-white" onClick={() => onChange('ALL')}>
-                        ZOOM ×
-                    </button>
-                )}
-                {ranges.slice(0, 7).map(r => (
-                    <button
-                        key={r.key}
-                        className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-all ${value === r.key ? 'bg-gray-800 text-white shadow-sm' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-100'}`}
-                        onClick={() => onChange(r.key)}
-                    >
-                        {r.label}
-                    </button>
-                ))}
-                {years.length > 0 && (
-                    <div className="relative">
-                        <select
-                            className={`appearance-none pl-2 pr-5 py-1 text-[11px] font-bold rounded-md border-0 cursor-pointer focus:outline-none ${isYear ? 'bg-gray-800 text-white' : 'bg-transparent text-gray-500 hover:text-gray-800'}`}
-                            value={isYear ? value : ''}
-                            onChange={e => { if (e.target.value) onChange(e.target.value); }}
-                        >
-                            <option value="" disabled>{isYear ? value : 'År'}</option>
-                            {years.map(y => <option key={y} value={y}>{y}</option>)}
-                        </select>
-                        <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-1">
-                            <i className={`ph ph-caret-down text-[9px] ${isYear ? 'text-white' : 'text-gray-400'}`}></i>
-                        </div>
-                    </div>
-                )}
-            </div>
-        </div>
-    );
-};
-
-const TickerSelector = ({ tickers, selected, onChange, COLORS }) => {
-    const [open, setOpen] = useState(false);
-    const [query, setQuery] = useState("");
-    const boxRef = useRef(null);
-    useEffect(() => {
-        if (!open) return;
-        const onClick = (e) => { if (!boxRef.current?.contains(e.target)) setOpen(false); };
-        window.addEventListener('mousedown', onClick);
-        return () => window.removeEventListener('mousedown', onClick);
-    }, [open]);
-
-    const filtered = query ? tickers.filter(t => t.toLowerCase().includes(query.toLowerCase())) : tickers;
-    const toggle = (t) => onChange(prev => prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]);
-
-    return (
-        <div className="relative" ref={boxRef}>
-            <button type="button" className="px-2.5 py-1 text-[11px] font-bold rounded-md text-gray-500 hover:text-gray-800 hover:bg-gray-100 transition-all flex items-center gap-1" onClick={() => setOpen(o => !o)}>
-                <i className="ph ph-chart-line-up"></i>
-                {selected.length > 0 && <span className="bg-blue-100 text-blue-700 px-1.5 rounded-full text-[10px]">{selected.length}</span>}
-            </button>
-            {open && (
-                <div className="absolute top-full right-0 mt-1 z-40 w-56 bg-white border border-gray-100 rounded-lg shadow-xl">
-                    <div className="p-2 border-b border-gray-100">
-                        <input type="text" className="w-full px-2 py-1.5 text-xs border border-gray-100 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-400" placeholder="Søg ticker…" value={query} onChange={e => setQuery(e.target.value)} />
-                    </div>
-                    <div className="max-h-48 overflow-auto p-1">
-                        {filtered.map((t, i) => (
-                            <button key={t} className={`w-full text-left px-2.5 py-1.5 text-xs rounded-md flex items-center gap-2 ${selected.includes(t) ? 'bg-blue-50 text-blue-700' : 'hover:bg-gray-50'}`} onClick={() => toggle(t)}>
-                                <span className="inline-block w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: COLORS[i % COLORS.length] }}></span>
-                                <span className="flex-1 font-medium">{t}</span>
-                                {selected.includes(t) && <i className="ph ph-check text-blue-600"></i>}
-                            </button>
-                        ))}
-                    </div>
-                    {selected.length > 0 && (
-                        <div className="p-2 border-t border-gray-100">
-                            <button className="w-full px-2 py-1 text-xs rounded-md text-gray-500 hover:bg-gray-100" onClick={() => { onChange([]); setOpen(false); }}>Nulstil</button>
-                        </div>
-                    )}
-                </div>
-            )}
-        </div>
-    );
-};
-
-// --- Animated Value Component ---
-const AnimatedValue = ({ value, formatter, className = "", showTrend = true, suffix = null }) => {
-    const [display, setDisplay] = useState(value);
-    const [diff, setDiff] = useState(0);
-
-    useEffect(() => {
-        if (value === display) return;
-        const startVal = display;
-        const endVal = value;
-        const diffVal = endVal - startVal;
-        
-        setDiff(diffVal);
-        
-        const duration = 1000;
-        const start = performance.now();
-        
-        let req;
-        const tick = (now) => {
-            const p = Math.min((now - start) / duration, 1);
-            const ease = 1 - Math.pow(1 - p, 4); // easeOutQuart
-            setDisplay(startVal + (endVal - startVal) * ease);
-            if (p < 1) req = requestAnimationFrame(tick);
-            else setDisplay(endVal);
-        };
-        req = requestAnimationFrame(tick);
-        
-        const timer = setTimeout(() => setDiff(0), 4000);
-        return () => { cancelAnimationFrame(req); clearTimeout(timer); };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [value]);
-
-    return (
-        <div className={`flex items-center ${className}`}>
-            <span>
-                {formatter ? formatter(display) : display}
-                {suffix}
-            </span>
-            {showTrend && Math.abs(diff) > 0.01 && (
-                <span className={`ml-2 flex items-center text-sm font-bold animate-in slide-in-from-bottom-2 fade-in duration-300 ${diff > 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
-                    <i className={`ph ${diff > 0 ? 'ph-arrow-up-right' : 'ph-arrow-down-right'}`}></i>
-                    {formatter ? formatter(Math.abs(diff)) : Math.abs(diff).toFixed(2)}
-                </span>
-            )}
-        </div>
-    );
-};
-
-// --- Updated Shared Chart Component ---
-// Recharts has no built-in touch support - its tooltip only reacts to real mouse
-// events. Re-dispatching each touch move as a synthetic mousemove lets the same
-// hover/tooltip behavior work with a finger, and touch-action:none stops the page
-// from scrolling underneath while the user scrubs across the chart.
-const dispatchSyntheticMouseMove = (touch) => {
-    const target = document.elementFromPoint(touch.clientX, touch.clientY);
-    target?.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: touch.clientX, clientY: touch.clientY }));
-};
-
-const CommonChart = ({ type, data, chartSelection, onChartMouse, isMulti, selectedTickers, COLORS, graphRange, numericYearTicks, showYearLines, settings, showGross, showInvested }) => (
-    <div
-        className="w-full h-full touch-none"
-        onTouchStart={e => e.touches[0] && dispatchSyntheticMouseMove(e.touches[0])}
-        onTouchMove={e => e.touches[0] && dispatchSyntheticMouseMove(e.touches[0])}
-    >
-    <ResponsiveContainer width="100%" height="100%">
-        <AreaChart data={data}
-            onMouseDown={e => onChartMouse(e, type, 'down')}
-            onMouseMove={e => onChartMouse(e, type, 'move')}
-            onMouseUp={() => onChartMouse(null, type, 'up')}
-            onMouseLeave={e => onChartMouse(e, type, 'leave')}
-        >
-            <defs>
-                <linearGradient id="colorVal" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.1} />
-                    <stop offset="95%" stopColor="#3b82f6" stopOpacity={0} />
-                </linearGradient>
-                <linearGradient id="colorNet" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#10b981" stopOpacity={0.2} />
-                    <stop offset="95%" stopColor="#10b981" stopOpacity={0} />
-                </linearGradient>
-                <linearGradient id="colorGrowth" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#10b981" stopOpacity={0.2} />
-                    <stop offset="95%" stopColor="#10b981" stopOpacity={0} />
-                </linearGradient>
-            </defs>
-            
-            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" opacity={1.0} />
-            
-            <XAxis 
-                dataKey="date" 
-                type="number" 
-                domain={['dataMin', 'dataMax']} 
-                tickFormatter={(ts) => {
-                    if (!ts) return '';
-                    const d = new Date(ts);
-                    const day = d.getDate();
-                    const month = ['Jan', 'Feb', 'Mar', 'Apr', 'Maj', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dec'][d.getMonth()];
-                    const year = d.getFullYear();
-                    return graphRange === 'ALL' ? `${month} ${year}` : `${day}. ${month}`;
-                }} 
-                ticks={graphRange === 'ALL' ? numericYearTicks : null} 
-                axisLine={false} 
-                tickLine={false} 
-                tick={{ fontSize: 10, fill: '#9ca3af' }} 
-                minTickGap={40} 
-            />
-            
-            <YAxis 
-                width={45} 
-                axisLine={false} 
-                tickLine={false} 
-                domain={['auto', 'auto']} 
-                tickFormatter={(v) => {
-                    if (type !== 'value') return `${v.toFixed(0)}%`;
-                    if (Math.abs(v) >= 1000000) return `${Number((v / 1000000).toFixed(2))}m`;
-                    if (Math.abs(v) >= 1000) return `${Number((v / 1000).toFixed(1))}k`;
-                    return v;
-                }} 
-                tick={{ fontSize: 10, fill: '#9ca3af' }} 
-            />
-
-            <Tooltip 
-                formatter={(v, n) => [type === 'value' ? formatCurrency(v) : `${v.toFixed(2)}%`, n === 'netValue' ? 'Efter Skat' : n === 'value' ? (type === 'value' ? 'Før Skat' : 'Portefølje') : n === 'benchmark' ? 'Benchmark' : n]} 
-                labelFormatter={(ts) => {
-                    if (!ts) return '';
-                    const d = new Date(ts);
-                    return `${d.getDate()}. ${['jan', 'feb', 'mar', 'apr', 'maj', 'jun', 'jul', 'aug', 'sep', 'okt', 'nov', 'dec'][d.getMonth()]} ${d.getFullYear()}`;
-                }}
-                contentStyle={{ fontSize: 12, borderRadius: 8, border: '1px solid #e5e7eb', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.05)' }}
-            />
-            
-            <ReferenceLine y={0} stroke="#d1d5db" strokeWidth={1} />
-            
-            {showYearLines && numericYearTicks.map(t => <ReferenceLine key={t} x={t} stroke="#e5e7eb" />)}
-
-            {chartSelection.chart === type && chartSelection.start && chartSelection.end && !isMulti && (
-                <ReferenceArea x1={Math.min(chartSelection.start, chartSelection.end)} x2={Math.max(chartSelection.start, chartSelection.end)} strokeOpacity={0.1} fill={type === 'growth' ? "#10b981" : "#2563eb"} fillOpacity={0.08} />
-            )}
-
-            {isMulti ? selectedTickers.map((t, i) => (
-                <Area key={t} type="monotone" dataKey={t} stroke={COLORS[i % COLORS.length]} strokeWidth={1.5} fill="none" isAnimationActive={false} />
-            )) : (
-                type === 'value' ? (
-                    <>
-                        {showInvested && (
-                            <Area type="step" dataKey="invested" name="Indskud" stroke="#9ca3af" strokeWidth={1} strokeDasharray="4 4" fill="none" isAnimationActive={false} />
-                        )}
-                        {showGross && (
-                            <Area type="monotone" dataKey="value" name="value" stroke="#3b82f6" strokeWidth={1.5} fill="url(#colorVal)" isAnimationActive={false} />
-                        )}
-                        <Area type="monotone" dataKey="netValue" name="netValue" stroke="#10b981" strokeWidth={1.5} fill="url(#colorNet)" isAnimationActive={false} />
-                    </>
-                ) : (
-                    <>
-                        <Area type="monotone" dataKey="value" stroke="#10b981" strokeWidth={1.5} fill="url(#colorGrowth)" isAnimationActive={false} />
-                        {settings.benchmarkTicker && <Area type="monotone" dataKey="benchmark" name="benchmark" stroke="#f59e0b" strokeWidth={1.5} strokeDasharray="3 3" fill="none" isAnimationActive={false} />}
-                    </>
-                )
-            )}
-        </AreaChart>
-    </ResponsiveContainer>
-    </div>
-);
-
-// --- Year-over-Year Chart ---
-const YOY_COLORS = ['#6366f1', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#14b8a6', '#f43f5e', '#0ea5e9', '#84cc16', '#d946ef'];
-const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'Maj', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dec'];
-
-const YearOverYearChart = ({ yoyData, selectedYears, years }) => {
-    if (!yoyData || !yoyData.data || yoyData.data.length === 0) {
-        return <div className="h-full flex items-center justify-center text-gray-400 text-sm italic">Ingen data</div>;
-    }
-    
-    const displayYears = selectedYears.length > 0 ? selectedYears : yoyData.years;
-    
-    return (
-        <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={yoyData.data}>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
-                <XAxis 
-                    dataKey="dayOfYear" 
-                    type="number" 
-                    domain={[0, 365]} 
-                    tickFormatter={(d) => MONTH_LABELS[Math.floor(d / 30.44)] || ''}
-                    ticks={[0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]}
-                    axisLine={false} 
-                    tickLine={false} 
-                    tick={{ fontSize: 10, fill: '#9ca3af' }} 
-                />
-                <YAxis 
-                    width={45} 
-                    axisLine={false} 
-                    tickLine={false} 
-                    tickFormatter={(v) => `${v.toFixed(0)}%`} 
-                    tick={{ fontSize: 10, fill: '#9ca3af' }} 
-                />
-                <Tooltip 
-                    formatter={(v, name) => [`${v.toFixed(2)}%`, name]}
-                    labelFormatter={(d) => {
-                        const month = MONTH_LABELS[Math.floor(d / 30.44)] || '';
-                        const dayInMonth = Math.round(d % 30.44) + 1;
-                        return `~${dayInMonth}. ${month}`;
-                    }}
-                    contentStyle={{ fontSize: 12, borderRadius: 8, border: '1px solid #e5e7eb', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.05)' }}
-                />
-                <ReferenceLine y={0} stroke="#d1d5db" strokeWidth={1} />
-                {displayYears.map((year, i) => (
-                    <Line 
-                        key={year} 
-                        type="monotone" 
-                        dataKey={year} 
-                        stroke={YOY_COLORS[i % YOY_COLORS.length]} 
-                        strokeWidth={year === String(new Date().getFullYear()) ? 2.5 : 1.5}
-                        strokeOpacity={year === String(new Date().getFullYear()) ? 1 : 0.7}
-                        dot={false} 
-                        isAnimationActive={false} 
-                    />
-                ))}
-            </LineChart>
-        </ResponsiveContainer>
-    );
-};
-
-// --- Main Component ---
 const DashboardView = ({ calc, marketData, settings, setSettings, uniqueTickers, years }) => {
     const [graphRange, setGraphRange] = useState('1Y');
     const [customRange, setCustomRange] = useState({ startIso: '', endIso: '' });
@@ -414,11 +98,10 @@ const DashboardView = ({ calc, marketData, settings, setSettings, uniqueTickers,
 
     // Use Custom Hook for Data Logic
     const { 
-        todayStats, numericValueData, numericGrowthData, yoyData, getFxRate, getPositionValueWithPrev 
-    } = useDashboardChartData(calc, marketData, settings, graphRange, customRange, selectedTickers);
+        todayStats, chartData, yoyData
+    } = useDashboardChartData(calc, marketData, settings, graphRange, customRange, selectedTickers, chartMode, fullscreenChart);
 
     // --- Chart Formatters ---
-    const COLORS = ['#2563eb', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#14b8a6', '#f43f5e', '#84cc16'];
     
     // Calculate Numeric Ticks for XAxis
     const numericYearTicks = years.map(y => new Date(`${y}-01-01`).getTime()).filter(t => !isNaN(t)).sort((a,b) => a-b);
@@ -458,17 +141,6 @@ const DashboardView = ({ calc, marketData, settings, setSettings, uniqueTickers,
         { label: 'Urealiseret (Aktier)', val: calc.unrealizedStockGain, icon: 'ph-hourglass', color: 'text-gray-600', bg: 'bg-gray-100', italic: true }
     ];
 
-    // Benchmarks List
-    const BENCHMARKS = [
-        { label: 'Ingen', ticker: '' },
-        { label: 'ACWI', ticker: 'SPYY.DE' },
-        { label: 'World', ticker: 'URTH' },
-        { label: 'Europa', ticker: 'XEU.TO' },
-        { label: 'S&P 500', ticker: '^GSPC' },
-        { label: 'NASDAQ', ticker: '^NDX' },
-        { label: 'Dow Jones', ticker: '^DJI' },
-        { label: 'C25', ticker: '^OMXC25' },
-    ];
     const benchLabel = (BENCHMARKS.find(b => b.ticker === settings.benchmarkTicker) || BENCHMARKS[0]).label;
     const isMulti = selectedTickers.length > 1;
 
@@ -558,11 +230,11 @@ const DashboardView = ({ calc, marketData, settings, setSettings, uniqueTickers,
         <div ref={rootRef} className="p-4 sm:p-6 md:p-8 space-y-4 sm:space-y-8 animate-in fade-in duration-500 max-w-6xl mx-auto">
             
             {/* --- MODALS --- */}
-            {modals.allocation && <AllocationModal onClose={() => toggleModal('allocation', false)} portfolio={calc.portfolio} marketData={marketData} getFxRate={getFxRate} />}
+            {modals.allocation && <AllocationModal onClose={() => toggleModal('allocation', false)} portfolio={calc.portfolio} marketData={marketData} />}
             {modals.liquidation && <LiquidationModal onClose={() => toggleModal('liquidation', false)} liq={calc.liquidation} />}
             {modals.taxBreakdown && <TaxBreakdownModal onClose={() => toggleModal('taxBreakdown', false)} currentVal={calc.currentVal} currentTax={calc.currentTax} breakdown={calc.currentTaxBreakdown} />}
             {modals.gain && <GainModal onClose={() => toggleModal('gain', false)} breakdown={breakdownData} total={allTimeGain} />}
-            {modals.movers && <MoversModal onClose={() => toggleModal('movers', false)} portfolio={calc.portfolio} marketData={marketData} getPositionValueWithPrev={getPositionValueWithPrev} />}
+            {modals.movers && <MoversModal onClose={() => toggleModal('movers', false)} portfolio={calc.portfolio} marketData={marketData} />}
 
             {/* --- FULLSCREEN MODAL --- */}
             {fullscreenChart && (
@@ -572,14 +244,14 @@ const DashboardView = ({ calc, marketData, settings, setSettings, uniqueTickers,
                             <div className="flex items-center gap-3">
                                 <RangeSelector value={graphRange} onChange={setGraphRange} years={years} />
                                 {fullscreenChart === 'growth' && !isMulti && settings.benchmarkTicker && (() => {
-                                    const last = numericGrowthData[numericGrowthData.length - 1];
+                                    const last = chartData.at(-1);
                                     const diff = (last?.value ?? 0) - (last?.benchmark ?? 0);
                                     if (!isFinite(diff)) return null;
                                     return <span className={`text-xs font-mono px-2 py-0.5 rounded ${diff >= 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>vs {benchLabel}: {diff >= 0 ? '+' : ''}{diff.toFixed(2)}%</span>;
                                 })()}
                             </div>
                             <div className="flex items-center gap-2">
-                                <TickerSelector tickers={uniqueTickers} selected={selectedTickers} onChange={setSelectedTickers} COLORS={COLORS} />
+                                <TickerSelector tickers={uniqueTickers} selected={selectedTickers} onChange={setSelectedTickers} colors={SERIES_COLORS} />
                                 {fullscreenChart === 'growth' && (
                                     <select className="px-2 py-1 text-[11px] font-bold rounded-md bg-gray-50 border border-gray-200 cursor-pointer focus:outline-none" value={settings.benchmarkTicker} onChange={e => setSettings(s => ({ ...s, benchmarkTicker: e.target.value }))}>
                                         {BENCHMARKS.map(b => (<option key={b.ticker} value={b.ticker}>{b.label}</option>))}
@@ -599,23 +271,22 @@ const DashboardView = ({ calc, marketData, settings, setSettings, uniqueTickers,
                             </div>
                         </div>
                         <div className="flex-1 p-4">
-                            <CommonChart 
+                            <Suspense fallback={null}><PerformanceChart 
                                 type={fullscreenChart} 
-                                data={fullscreenChart === 'growth' ? numericGrowthData : numericValueData}
+                                data={chartData}
                                 chartSelection={chartSelection}
                                 onChartMouse={handleChartMouse}
                                 isMulti={isMulti}
                                 selectedTickers={selectedTickers}
-                                COLORS={COLORS}
                                 graphRange={graphRange}
                                 numericYearTicks={numericYearTicks}
                                 showYearLines={showYearLines}
                                 settings={settings}
                                 showGross={showGross}
                                 showInvested={showInvested}
-                            />
+                            /></Suspense>
                         </div>
-                        {renderZoomStrip(fullscreenChart, fullscreenChart === 'growth' ? numericGrowthData : numericValueData)}
+                        {renderZoomStrip(fullscreenChart, chartData)}
                     </div>
                 </ModalPortal>
             )}
@@ -730,7 +401,7 @@ const DashboardView = ({ calc, marketData, settings, setSettings, uniqueTickers,
                                 {/* Right actions */}
                                 <div className="flex items-center gap-1">
                                     {chartMode !== 'yoy' && (
-                                        <TickerSelector tickers={uniqueTickers} selected={selectedTickers} onChange={setSelectedTickers} COLORS={COLORS} />
+                                        <TickerSelector tickers={uniqueTickers} selected={selectedTickers} onChange={setSelectedTickers} colors={SERIES_COLORS} />
                                     )}
                                     {chartMode === 'value' && (
                                         <>
@@ -823,17 +494,16 @@ const DashboardView = ({ calc, marketData, settings, setSettings, uniqueTickers,
 
                         {/* Chart area: fills exactly to the bottom of the screen on phones (see mobileChartHeight above) */}
                         <div ref={chartAreaRef} className="h-64 sm:h-72 w-full" style={mobileChartHeight ? { height: mobileChartHeight } : undefined}>
-                            {chartMode === 'yoy' ? (
-                                <YearOverYearChart yoyData={yoyData} selectedYears={yoySelectedYears} years={years} />
+                            <Suspense fallback={null}>{chartMode === 'yoy' ? (
+                                <YearOverYearChart yoyData={yoyData} selectedYears={yoySelectedYears} />
                             ) : (
-                                <CommonChart 
+                                <PerformanceChart 
                                     type={chartMode} 
-                                    data={chartMode === 'growth' ? numericGrowthData : numericValueData}
+                                    data={chartData}
                                     chartSelection={chartSelection}
                                     onChartMouse={handleChartMouse}
                                     isMulti={isMulti}
                                     selectedTickers={selectedTickers}
-                                    COLORS={COLORS}
                                     graphRange={graphRange}
                                     numericYearTicks={numericYearTicks}
                                     showYearLines={showYearLines}
@@ -841,15 +511,15 @@ const DashboardView = ({ calc, marketData, settings, setSettings, uniqueTickers,
                                     showGross={showGross}
                                     showInvested={showInvested}
                                 />
-                            )}
+                            )}</Suspense>
                         </div>
 
                         {/* Zoom strip below chart */}
-                        {chartMode !== 'yoy' && renderZoomStrip(chartMode, chartMode === 'growth' ? numericGrowthData : numericValueData)}
+                        {chartMode !== 'yoy' && renderZoomStrip(chartMode, chartData)}
                         
                         {/* Benchmark comparison note */}
                         {chartMode === 'growth' && !isMulti && settings.benchmarkTicker && (() => {
-                            const last = numericGrowthData[numericGrowthData.length - 1];
+                            const last = chartData.at(-1);
                             if (!last) return null;
                             const portfolio = last.value ?? 0;
                             const bench = last.benchmark ?? 0;
@@ -869,7 +539,7 @@ const DashboardView = ({ calc, marketData, settings, setSettings, uniqueTickers,
                             <div className="hidden sm:flex mt-2 items-center gap-1.5 flex-wrap">
                                 {selectedTickers.map((t, i) => (
                                     <span key={t} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-gray-100 text-gray-600">
-                                        <span className="inline-block w-2 h-2 rounded-full" style={{ backgroundColor: COLORS[i % COLORS.length] }}></span>
+                                        <span className="inline-block w-2 h-2 rounded-full" style={{ backgroundColor: SERIES_COLORS[i % SERIES_COLORS.length] }}></span>
                                         {t}
                                         <button className="ml-0.5 text-gray-400 hover:text-gray-600" onClick={() => setSelectedTickers(prev => prev.filter(x => x !== t))}>×</button>
                                     </span>

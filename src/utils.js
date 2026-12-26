@@ -1,5 +1,6 @@
-export const MONTHS_DK = ['jan', 'feb', 'mar', 'apr', 'maj', 'jun', 'jul', 'aug', 'sep', 'okt', 'nov', 'dec'];
-export const CSV_COLUMNS = ['Date', 'Type', 'Ticker', 'Qty', 'Price', 'Currency', 'FxRate', 'Commission', 'Withheld Tax', 'Account', 'Note'];
+export const CSV_COLUMNS = ['Date', 'Type', 'Ticker', 'Qty', 'Price', 'Currency', 'FxRate', 'Commission', 'Withheld Tax', 'Account', 'Note', 'ImportId'];
+// ImportId links a row to its Saxo transaction and is stored in the CSV, but never edited by hand.
+export const EDITOR_COLUMNS = CSV_COLUMNS.filter(c => c !== 'ImportId');
 export const TYPE_OPTIONS = ['Stock', 'ETF', 'Cash', 'Dividend', 'Option'];
 export const CURRENCY_OPTIONS = ['DKK', 'USD', 'EUR', 'NOK', 'SEK', 'GBP'];
 
@@ -20,31 +21,6 @@ export const calculateDanishTax = (amount, limit) => {
     if (amount <= 0) return 0;
     if (amount <= limit) return amount * 0.27;
     return (limit * 0.27) + ((amount - limit) * 0.42);
-};
-
-export const toPrettyDate = (danishDate) => {
-    if (!danishDate || danishDate.length < 8) return danishDate;
-    const [d, m, y] = danishDate.split('/');
-    if (!d || !m || !y) return danishDate;
-
-    const mName = MONTHS_DK[parseInt(m, 10) - 1];
-    // Ensure day is zero-padded (e.g. "6" -> "06")
-    const dPad = d.toString().padStart(2, '0');
-    return `${dPad}-${mName}-${y}`;
-};
-
-export const toIso = (danishDate) => {
-    if (!danishDate || danishDate.length < 10) return '';
-    const [d, m, y] = danishDate.split('/');
-    if (!d || !m || !y) return '';
-    return `${y}-${m}-${d}`;
-};
-
-// NEW: Convert YYYY-MM-DD (ISO from input) -> DD/MM/YYYY (Danish for storage)
-export const fromIso = (isoDate) => {
-    if (!isoDate) return '';
-    const [y, m, d] = isoDate.split('-');
-    return `${d}/${m}/${y}`;
 };
 
 export const parseDanishNumber = (str) => {
@@ -69,7 +45,7 @@ export const parseDanishNumber = (str) => {
 export const parseDanishDate = (dateStr) => {
     if (!dateStr) return null;
     try {
-        const parts = String(dateStr).trim().split(/[\/\.\s:]+/);
+        const parts = String(dateStr).trim().split(/[/.\s:]+/);
         if (parts.length < 3) return null;
         return new Date(parseInt(parts[2], 10), parseInt(parts[1], 10) - 1, parseInt(parts[0], 10));
     } catch { return null; }
@@ -77,25 +53,32 @@ export const parseDanishDate = (dateStr) => {
 
 export const getLocalISO = (dateObj) => {
     if (!dateObj || isNaN(dateObj)) return '';
-    const offset = dateObj.getTimezoneOffset() * 60000;
-    return new Date(dateObj.getTime() - offset).toISOString().split('T')[0];
+    const month = dateObj.getMonth() + 1;
+    const day = dateObj.getDate();
+    return `${dateObj.getFullYear()}-${month < 10 ? '0' : ''}${month}-${day < 10 ? '0' : ''}${day}`;
 };
 
-export const formatDanishNumber = (val, decimals = 2) => {
-    const n = parseDanishNumber(val);
-    return new Intl.NumberFormat('da-DK', {
-        minimumFractionDigits: 0,
-        maximumFractionDigits: decimals
-    }).format(n);
+// Creating a formatter costs far more than using it, and tables format thousands of numbers.
+const formatters = new Map();
+const getFormatter = (minDecimals, maxDecimals, currency) => {
+    const key = `${minDecimals}|${maxDecimals}|${currency || ''}`;
+    if (!formatters.has(key)) {
+        formatters.set(key, new Intl.NumberFormat('da-DK', {
+            minimumFractionDigits: minDecimals,
+            maximumFractionDigits: maxDecimals,
+            ...(currency && { style: 'currency', currency })
+        }));
+    }
+    return formatters.get(key);
 };
 
+export const formatDanishNumber = (val, decimals = 2) => getFormatter(0, decimals).format(parseDanishNumber(val));
 
-export const formatCurrency = (val, currency = 'DKK') =>
-    new Intl.NumberFormat('da-DK', { style: 'currency', currency }).format(val || 0);
+export const formatNumber2 = (val) => getFormatter(2, 2).format(parseDanishNumber(val));
 
-// Helper: Format currency with no decimals
-export const formatCurrencyNoDecimals = (val, currency = 'DKK') =>
-    new Intl.NumberFormat('da-DK', { style: 'currency', currency, minimumFractionDigits: 0, maximumFractionDigits: 0 }).format(val || 0);
+export const formatCurrency = (val, currency = 'DKK') => getFormatter(2, 2, currency).format(val || 0);
+
+export const formatCurrencyNoDecimals = (val, currency = 'DKK') => getFormatter(0, 0, currency).format(val || 0);
 
 export const normalizeDate = (rawStr) => {
     if (!rawStr) return '';
@@ -118,8 +101,6 @@ export const normalizeDate = (rawStr) => {
     // Fallback
     return s;
 };
-
-export const formatNumber2 = (val) => new Intl.NumberFormat('da-DK', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(parseDanishNumber(val) || 0);
 
 export const displayDateToIso = (dStr) => {
     if (!dStr) return '';
@@ -163,6 +144,7 @@ export const normalizeCsvRow = (row) => {
     out['Ticker'] = String(out['Ticker'] || '').trim();
     out['Account'] = String(out['Account'] || '').trim();
     out['Note'] = String(out['Note'] || '').trim();
+    out['ImportId'] = String(out['ImportId'] || '').trim();
 
     const resolvedType = determineType(out['Type'], out['Ticker'], out['Qty']);
     out['Type'] = resolvedType;
@@ -188,10 +170,15 @@ export const normalizeCsvRow = (row) => {
     return out;
 };
 
-export const ensureRowId = (row) => {
-    if (row._id) return row;
-    return { ...row, _id: crypto.randomUUID ? crypto.randomUUID() : `r_${Date.now()}_${Math.random().toString(36).slice(2)}` };
-};
+// randomUUID only exists in secure contexts, so plain-http LAN access needs the fallback.
+export const createRowId = () =>
+    crypto.randomUUID ? crypto.randomUUID() : `r_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+
+export const ensureRowId = (row) => (row._id ? row : { ...row, _id: createRowId() });
+
+export const todayDanish = () => normalizeDate(getLocalISO(new Date()));
+
+export const danishToIso = (danishDate) => getLocalISO(parseDanishDate(danishDate));
 
 export const normalizeAllRows = (rows) => rows.map(r => ensureRowId(normalizeCsvRow(r)));
 
@@ -312,39 +299,17 @@ export function rowsToTransactions(rows) {
     return txs;
 }
 
-/**
- * Compresses Yahoo object array to a minimal Tuple array for storage.
- * Input: [{ date: '2023-01-01', close: 100.5, ... }, ...]
- * Output: { u: 1672531200 (last_updated), h: [[19348, 100.5], [19349, 101.2]] } 
- * (We store days-since-epoch to save even more space than full timestamps)
- */
-export const compressMarketData = (history) => {
-    if (!history || history.length === 0) return [];
-    
-    return history.map(h => {
-        // Store date as "Days since 1970" to save space (integer vs long string)
-        const date = new Date(h.date);
-        const days = Math.floor(date.getTime() / (1000 * 60 * 60 * 24));
-        // Round price to 2 decimals to save string length in JSON
-        const price = Math.round(h.close * 100) / 100; 
-        return [days, price];
-    });
+// Price history is cached as [days since 1970, close], about a third of the size of dated objects.
+const DAY_MS = 86400000;
+
+export const compressMarketData = (history) =>
+    (history || []).map(({ date, close }) => [Math.floor(Date.parse(date) / DAY_MS), close]);
+
+const dateStrings = new Map(); // all tickers share the same dates
+const dayToDateStr = (day) => {
+    if (!dateStrings.has(day)) dateStrings.set(day, new Date(day * DAY_MS).toISOString().slice(0, 10));
+    return dateStrings.get(day);
 };
 
-/**
- * Decompresses the Tuple array back to the Object format the app expects.
- */
-export const decompressMarketData = (compressedHistory) => {
-    if (!compressedHistory || !Array.isArray(compressedHistory)) return [];
-
-    return compressedHistory.map(tuple => {
-        const [days, price] = tuple;
-        // Convert days-since-epoch back to YYYY-MM-DD
-        const dateObj = new Date(days * 24 * 60 * 60 * 1000);
-        const dateStr = dateObj.toISOString().split('T')[0];
-        return {
-            date: dateStr,
-            close: price
-        };
-    });
-};
+export const decompressMarketData = (compressed) =>
+    (Array.isArray(compressed) ? compressed : []).map(([day, close]) => ({ date: dayToDateStr(day), close }));
